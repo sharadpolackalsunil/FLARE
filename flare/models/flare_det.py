@@ -61,6 +61,7 @@ class FLAREDetConfig:
     reg_max: int = 16
     trace_shortcut: bool = True          # ablation: P2 HP trace (True) vs full P2 features (False)
     boundary_head: bool = True           # ablation: boundary map on/off
+    mask_head: bool = True               # forged-pixel mask channel (for mask IoU)
     return_gate_attention: bool = False  # for the optional auxiliary gate-mask loss
     act: Literal["hardswish", "relu"] = "hardswish"
 
@@ -78,8 +79,10 @@ class FLAREDet(nn.Module):
         c = self.backbone.out_channels
         self.neck = PANLiteNeck(c, width=cfg.neck_width, trace_channels=c[0], boundary_width=cfg.boundary_width,
                                 act=cfg.act, deploy=deploy)
+        self.seg_names = tuple(n for n, on in (("mask", cfg.mask_head), ("boundary", cfg.boundary_head)) if on)
         self.head = FLAREDetHead(self.neck.out_channels, n_types=cfg.n_types, reg_max=cfg.reg_max,
-                                 width=cfg.head_width, act=cfg.act, deploy=deploy)
+                                 width=cfg.head_width, act=cfg.act, deploy=deploy,
+                                 seg_channels=max(1, len(self.seg_names)))
         self.deploy = deploy
 
     # ------------------------------------------------------------------
@@ -105,23 +108,25 @@ class FLAREDet(nn.Module):
         return tuple(outs), trace, gates
 
     def forward(self, x: Tensor):
-        """Training/eval form: dict with per-level (box, obj, cls), boundary logits, gate maps."""
+        """Training/eval form: dict with per-level (box, obj, cls), stride-4 seg logits
+        (channels named by ``seg_names``), and gate maps when requested."""
         (p2, p3, p4, p5), trace, gates = self.backbone_forward(x)
         b4, n3, n4, n5 = self.neck(trace, p3, p4, p5)
         levels, boundary = self.head(b4, (n3, n4, n5))
-        out = {"levels": levels, "boundary": boundary if self.config.boundary_head else None, "strides": self.STRIDES}
+        out = {"levels": levels, "seg": boundary if self.seg_names else None, "seg_names": self.seg_names,
+               "strides": self.STRIDES}
         if self.config.return_gate_attention:
             out["gates"] = gates
         return out
 
     def forward_export(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Flat tuple for ONNX: (box3, obj3, [cls3], box4, obj4, [cls4], box5, obj5, [cls5], boundary)."""
+        """Flat tuple for ONNX: (box3, obj3, [cls3], box4, obj4, [cls4], box5, obj5, [cls5], [seg])."""
         out = self.forward(x)
         flat: list[Tensor] = []
         for box, obj, cls in out["levels"]:
             flat += [box, obj] + ([cls] if cls is not None else [])
-        if out["boundary"] is not None:
-            flat.append(out["boundary"])
+        if out["seg"] is not None:
+            flat.append(out["seg"])
         return tuple(flat)
 
     def switch_to_deploy(self, input_size: tuple[int, int] | None = None) -> None:
