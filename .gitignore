@@ -1,0 +1,34 @@
+# Byte-compiled / Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Secrets & environment
+.env
+.env.*
+
+# Model checkpoints & weights
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Exported graphs & engines
+*.onnx
+*.onnx.data
+*.engine
+*.trt
+
+# Datasets & experiment logs
+data/
+runs/
+wandb/
