@@ -397,6 +397,7 @@ def run_phase0(
     fake_dirs: Sequence[str] = (),
     num_workers: int = 0,
     margin: float = 0.015,
+    save_dir: Path | None = None,
 ) -> tuple[list[VariantResult], PhaseZeroVerdict | None]:
     """Train and evaluate the Phase 0 variants over several seeds and return the verdict.
 
@@ -442,6 +443,10 @@ def run_phase0(
             clf, best_epoch, val_auc = _train_variant(spec, train_loader, val_loader, val_vids,
                                                       epochs=epochs, lr=lr, device=device)
             params = sum(p.numel() for p in clf.parameters())
+            if save_dir is not None:  # train-form weights, loadable by linear/spectral probes
+                save_dir.mkdir(parents=True, exist_ok=True)
+                torch.save({"model": clf.state_dict(), "config": asdict(spec.config), "variant": spec.name,
+                            "seed": int(seed)}, save_dir / f"{spec.name}_seed{seed}.pt")
             clf.eval()
             clf.backbone.switch_to_deploy(input_size=input_size)
             scores, labels = _predict(clf, eval_loader, device)
@@ -528,6 +533,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--eval-ptq", action="store_true", help="Also measure INT8 PTQ AUC with/without fix.")
     parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--save-dir", type=Path, default=None, help="save each trained variant (train-form weights)")
     args = parser.parse_args()
 
     datasets = None
@@ -557,6 +563,7 @@ def main() -> None:
         fake_dirs=args.fake_dirs,
         num_workers=args.num_workers,
         margin=args.margin,
+        save_dir=args.save_dir,
     )
 
     print("=== Phase 0: 5-Way Operator Micro-Ablation ===")

@@ -77,7 +77,10 @@ class StoreFrameDataset(Dataset):  # type: ignore[type-arg]
     def __init__(self, index_csv: str, store_root: str, split: str, *, methods: Sequence[str] | None = None,
                  labels: Sequence[int] | None = None, frames_per_video: int = 8, size: int = 224,
                  train: bool = False, augment: ForensicAugment | None = None, sbi: float = 0.0,
-                 seed: int = 0, max_missing_fraction: float = 0.05) -> None:
+                 seed: int = 0, max_missing_fraction: float = 0.05, target: str = "label") -> None:
+        if target not in ("label", "method"):
+            raise ValueError("target must be 'label' or 'method'")
+        self.target = target
         self.root = store_root
         self.size = size
         self.train = train
@@ -113,6 +116,9 @@ class StoreFrameDataset(Dataset):  # type: ignore[type-arg]
         if self.sbi > 0:
             self._check_landmarks()
         self.items = [(vi, s) for vi in range(len(self.videos)) for s in range(self.k)]
+        # Generator classes for target="method" (e.g. youtube, Deepfakes, Face2Face, ...)
+        self.classes = sorted({v.method for v in self.videos})
+        self.class_to_idx = {c: i for i, c in enumerate(self.classes)}
         self._frames_cache: dict[str, np.ndarray] = {}
 
     def _check_landmarks(self) -> None:
@@ -132,6 +138,13 @@ class StoreFrameDataset(Dataset):  # type: ignore[type-arg]
     @property
     def labels(self) -> list[int]:
         return [self.videos[vi].label for vi, _ in self.items]
+
+    @property
+    def targets(self) -> list[int]:
+        """What __getitem__ returns as y: real/fake label, or generator class index."""
+        if self.target == "label":
+            return self.labels
+        return [self.class_to_idx[self.videos[vi].method] for vi, _ in self.items]
 
     def _item_rng(self, i: int) -> random.Random:
         """Per-item RNG. torch.initial_seed() differs per DataLoader worker and per epoch,
@@ -168,7 +181,8 @@ class StoreFrameDataset(Dataset):  # type: ignore[type-arg]
             label = 1
         if self.augment is not None:
             img = self.augment(img, rng)
-        return to_tensor(img, self.size), label
+        y = label if self.target == "label" else self.class_to_idx[v.method]
+        return to_tensor(img, self.size), y
 
 
 def phase0_datasets_from_store(*, index: str, store: str, eval_index: str, eval_store: str,
