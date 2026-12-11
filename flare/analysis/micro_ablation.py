@@ -23,6 +23,15 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import DataLoader, TensorDataset
 
+from flare.analysis.ablation_protocol import (
+    PhaseZeroVerdict,
+    match_widths,
+    phase0_verdict,
+    scan_labeled_folder,
+    split_by_video,
+    video_level,
+    with_widths,
+)
 from flare.analysis.int8_dc_check import build_ptq_model
 from flare.models.backbone import FLAREBackbone, FLAREBackboneConfig
 from flare.utils import seed_everything
@@ -47,6 +56,11 @@ class VariantResult:
     fp32_acc: float
     int8_no_fix_auc: float | None = None
     int8_zero_sum_auc: float | None = None
+    seed: int | None = None
+    widths: tuple[int, int, int, int] | None = None
+    best_epoch: int | None = None
+    source_val_auc: float | None = None
+    level: str = "image"
 
 
 def compute_roc_auc(scores: np.ndarray, labels: np.ndarray) -> float:
@@ -221,44 +235,246 @@ def _make_synthetic_cross_domain_data(
     return TensorDataset(x_tr, y_tr), TensorDataset(x_ev, y_ev)
 
 
+class _LabeledImageDataset(torch.utils.data.Dataset):  # type: ignore[type-arg]
+    """Images with explicit real=0 / fake=1 labels (see ablation_protocol.label_for_folder)."""
+
+    def __init__(self, samples: list, transform: object) -> None:
+        self.samples = samples
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, i: int) -> tuple[Tensor, int]:
+        from PIL import Image
+
+        s = self.samples[i]
+        with Image.open(s.path) as im:
+            img = im.convert("RGB")
+        return self.transform(img), s.label  # type: ignore[operator]
+
+
+def _image_transforms(input_size: tuple[int, int], train: bool) -> object:
+    from torchvision import transforms
+
+    ops: list[object] = [transforms.Resize(input_size)]
+    if train:
+        ops.append(transforms.RandomHorizontalFlip())
+    ops += [
+        transforms.ToTensor(),
+        transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+    ]
+    return transforms.Compose(ops)
+
+
 def _load_imagefolder_datasets(
     train_dir: Path,
     eval_dir: Path,
     input_size: tuple[int, int],
-) -> tuple[object, object]:
-    from torchvision import datasets, transforms
+    *,
+    val_fraction: float = 0.1,
+    seed: int = 42,
+    real_dirs: Sequence[str] = (),
+    fake_dirs: Sequence[str] = (),
+) -> tuple[object, object, object, list[str], list[str]]:
+    """(train, source_val, eval, source_val_video_ids, eval_video_ids) with explicit labels.
 
-    tfm = transforms.Compose(
-        [
-            transforms.Resize(input_size),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-        ]
+    The source validation split holds out whole videos of the TRAINING set and is used
+    only to pick the epoch; the eval (target) set is never used for any choice.
+    """
+    train_samples = scan_labeled_folder(train_dir, real_dirs, fake_dirs)
+    eval_samples = scan_labeled_folder(eval_dir, real_dirs, fake_dirs)
+    tr_idx, va_idx = split_by_video([s.video_id for s in train_samples], val_fraction, seed)
+    tr = [train_samples[i] for i in tr_idx]
+    va = [train_samples[i] for i in va_idx]
+    return (
+        _LabeledImageDataset(tr, _image_transforms(input_size, train=True)),
+        _LabeledImageDataset(va, _image_transforms(input_size, train=False)),
+        _LabeledImageDataset(eval_samples, _image_transforms(input_size, train=False)),
+        [s.video_id for s in va],
+        [s.video_id for s in eval_samples],
     )
-    return datasets.ImageFolder(str(train_dir), transform=tfm), datasets.ImageFolder(str(eval_dir), transform=tfm)
 
 
-def _evaluate_classifier(
-    model: nn.Module,
-    loader: DataLoader[tuple[Tensor, Tensor]],
-    device: torch.device,
-) -> tuple[float, float, float]:
+def _predict(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[np.ndarray, np.ndarray]:  # type: ignore[type-arg]
+    """P(fake) per sample in loader order, and labels."""
     model.eval()
-    all_probs: list[np.ndarray] = []
-    all_labels: list[np.ndarray] = []
+    probs: list[np.ndarray] = []
+    labels: list[np.ndarray] = []
     with torch.no_grad():
-        for xb, yb in loader:
+        for batch in loader:
+            xb, yb = batch[0], batch[1]
             logits = model(xb.to(device))
-            probs = F.softmax(logits, dim=1)[:, 1].cpu().numpy()
-            all_probs.append(probs)
-            all_labels.append(yb.numpy())
+            probs.append(F.softmax(logits.float(), dim=1)[:, 1].cpu().numpy())
+            labels.append(np.asarray(yb))
+    return np.concatenate(probs), np.concatenate(labels).astype(np.int64)
 
-    scores = np.concatenate(all_probs)
-    labels = np.concatenate(all_labels)
-    auc = compute_roc_auc(scores, labels)
-    eer = compute_eer(scores, labels)
+
+def _score(scores: np.ndarray, labels: np.ndarray, video_ids: Sequence[str] | None) -> tuple[float, float, float, str]:
+    """(AUC, EER, acc, level). Video level when video ids group several frames."""
+    level = "image"
+    if video_ids is not None and len(set(video_ids)) < len(video_ids):
+        scores, labels, _ = video_level(scores, labels, video_ids)
+        level = "video"
     acc = float(((scores >= 0.5).astype(np.int64) == labels).mean())
-    return auc, eer, acc
+    return compute_roc_auc(scores, labels), compute_eer(scores, labels), acc, level
+
+
+def _count_params(config: FLAREBackboneConfig) -> int:
+    return sum(p.numel() for p in ForensicClassifier(FLAREBackbone(config)).parameters())
+
+
+def match_variant_params(specs: Sequence[VariantSpec], reference: str = "flare_hp_energy_softmax_lp",
+                         tol: float = 0.05) -> list[VariantSpec]:
+    """Rescale each variant's widths so its parameter count matches ``reference`` (AGENT.md:
+    'matched params & latency'). Widths stay multiples of 8."""
+    ref = next(s for s in specs if s.name == reference)
+    target = _count_params(ref.config)
+    out = []
+    for spec in specs:
+        if spec.name == reference:
+            out.append(spec)
+            continue
+        widths, _ = match_widths(lambda w, c=spec.config: _count_params(with_widths(c, w)),
+                                 spec.config.widths, target, tol=tol)
+        out.append(VariantSpec(spec.name, with_widths(spec.config, widths)))
+    return out
+
+
+def _train_variant(
+    spec: VariantSpec,
+    train_loader: DataLoader,  # type: ignore[type-arg]
+    val_loader: DataLoader | None,  # type: ignore[type-arg]
+    val_video_ids: Sequence[str] | None,
+    *,
+    epochs: int,
+    lr: float,
+    device: torch.device,
+) -> tuple[ForensicClassifier, int | None, float | None]:
+    """Train with cosine LR; keep the epoch with the best SOURCE-validation AUC."""
+    clf = ForensicClassifier(FLAREBackbone(spec.config)).to(device)
+    opt = torch.optim.AdamW(clf.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * len(train_loader)))
+    best_state, best_auc, best_epoch = None, None, None
+    for epoch in range(epochs):
+        clf.train()
+        for batch in train_loader:
+            xb, yb = batch[0].to(device), batch[1].to(device)
+            opt.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(clf(xb), yb)
+            loss.backward()
+            opt.step()
+            sched.step()
+        if val_loader is not None:
+            sc, lab = _predict(clf, val_loader, device)
+            if len(set(lab.tolist())) == 2:
+                auc = _score(sc, lab, val_video_ids)[0]
+                if best_auc is None or auc > best_auc:
+                    best_auc, best_epoch = auc, epoch
+                    best_state = {k: v.detach().clone() for k, v in clf.state_dict().items()}
+    if best_state is not None:
+        clf.load_state_dict(best_state)
+    return clf, best_epoch, best_auc
+
+
+def run_phase0(
+    *,
+    seeds: Sequence[int] = (42,),
+    input_size: tuple[int, int] = (128, 128),
+    widths: tuple[int, int, int, int] = (16, 32, 64, 128),
+    depths: tuple[int, int, int, int] = (1, 1, 2, 1),
+    epochs: int = 3,
+    batch_size: int = 16,
+    lr: float = 3e-3,
+    train_dir: Path | None = None,
+    eval_dir: Path | None = None,
+    datasets: tuple[object, object, object, list[str] | None, list[str] | None] | None = None,
+    variants: Sequence[VariantSpec] | None = None,
+    eval_ptq: bool = False,
+    match_params: bool = False,
+    val_fraction: float = 0.1,
+    real_dirs: Sequence[str] = (),
+    fake_dirs: Sequence[str] = (),
+    num_workers: int = 0,
+    margin: float = 0.015,
+) -> tuple[list[VariantResult], PhaseZeroVerdict | None]:
+    """Train and evaluate the Phase 0 variants over several seeds and return the verdict.
+
+    ``datasets`` may supply (train, source_val, eval, source_val_video_ids, eval_video_ids)
+    directly (e.g. from flare.datasets); otherwise image folders or synthetic data are used.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seed0 = int(seeds[0])
+    val_ds = None
+    val_vids: list[str] | None = None
+    eval_vids: list[str] | None = None
+    if datasets is not None:
+        train_ds, val_ds, eval_ds, val_vids, eval_vids = datasets
+    elif train_dir is not None and eval_dir is not None:
+        train_ds, val_ds, eval_ds, val_vids, eval_vids = _load_imagefolder_datasets(
+            train_dir, eval_dir, input_size, val_fraction=val_fraction, seed=seed0,
+            real_dirs=real_dirs, fake_dirs=fake_dirs)
+    else:
+        train_ds, eval_ds = _make_synthetic_cross_domain_data(
+            num_train=64, num_eval=32, input_size=input_size, seed=seed0)
+
+    specs = list(variants) if variants is not None else build_five_way_variants(
+        widths=widths, depths=depths, input_size=input_size)
+    if match_params:
+        specs = match_variant_params(specs)
+
+    eval_loader: DataLoader = DataLoader(eval_ds, batch_size=batch_size, shuffle=False,  # type: ignore[arg-type]
+                                         num_workers=num_workers)
+    val_loader: DataLoader | None = (DataLoader(val_ds, batch_size=batch_size, shuffle=False,  # type: ignore[arg-type]
+                                                num_workers=num_workers) if val_ds is not None else None)
+
+    results: list[VariantResult] = []
+    per_seed_auc: dict[str, list[float]] = {s.name: [] for s in specs}
+    seed_avg_scores: dict[str, np.ndarray] = {}
+    eval_labels_final: np.ndarray | None = None
+
+    for seed in seeds:
+        for spec in specs:
+            seed_everything(int(seed))
+            gen = torch.Generator().manual_seed(int(seed))
+            train_loader: DataLoader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  # type: ignore[arg-type]
+                                                  generator=gen, num_workers=num_workers)
+            clf, best_epoch, val_auc = _train_variant(spec, train_loader, val_loader, val_vids,
+                                                      epochs=epochs, lr=lr, device=device)
+            params = sum(p.numel() for p in clf.parameters())
+            clf.eval()
+            clf.backbone.switch_to_deploy(input_size=input_size)
+            scores, labels = _predict(clf, eval_loader, device)
+            fp32_auc, fp32_eer, fp32_acc, level = _score(scores, labels, eval_vids)
+
+            sc_level, lab_level = scores, labels
+            if level == "video":
+                sc_level, lab_level, _ = video_level(scores, labels, eval_vids)  # type: ignore[arg-type]
+            seed_avg_scores[spec.name] = seed_avg_scores.get(spec.name, 0) + sc_level / len(seeds)
+            eval_labels_final = lab_level
+            per_seed_auc[spec.name].append(fp32_auc)
+
+            int8_nf_auc: float | None = None
+            int8_zs_auc: float | None = None
+            if eval_ptq:
+                calib_batch = next(iter(train_loader))[0]
+                ptq_nf = build_ptq_model(clf.cpu(), calib_batch.cpu(), zero_sum_fix=False)
+                ptq_zs = build_ptq_model(clf.cpu(), calib_batch.cpu(), zero_sum_fix=True)
+                s_nf, l_nf = _predict(ptq_nf, eval_loader, torch.device("cpu"))
+                s_zs, l_zs = _predict(ptq_zs, eval_loader, torch.device("cpu"))
+                int8_nf_auc = _score(s_nf, l_nf, eval_vids)[0]
+                int8_zs_auc = _score(s_zs, l_zs, eval_vids)[0]
+
+            results.append(VariantResult(
+                name=spec.name, params=params, fp32_auc=fp32_auc, fp32_eer=fp32_eer, fp32_acc=fp32_acc,
+                int8_no_fix_auc=int8_nf_auc, int8_zero_sum_auc=int8_zs_auc, seed=int(seed),
+                widths=tuple(spec.config.widths), best_epoch=best_epoch, source_val_auc=val_auc, level=level))
+
+    verdict = None
+    names = {s.name for s in specs}
+    if {"flare_hp_energy", "flare_hp_energy_softmax_lp", "repdw_conam", "flare_mean_contrast"} <= names:
+        verdict = phase0_verdict(per_seed_auc, seed_avg_scores, eval_labels_final, margin=margin)  # type: ignore[arg-type]
+    return results, verdict
 
 
 def run_five_way_ablation(
@@ -275,93 +491,36 @@ def run_five_way_ablation(
     variants: Sequence[VariantSpec] | None = None,
     eval_ptq: bool = False,
 ) -> list[VariantResult]:
-    """Train and evaluate the 5 Phase 0 operator variants on real or synthetic cross-domain crops."""
-    seed_everything(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    if train_dir is not None and eval_dir is not None:
-        train_ds, eval_ds = _load_imagefolder_datasets(train_dir, eval_dir, input_size)
-    else:
-        train_ds, eval_ds = _make_synthetic_cross_domain_data(
-            num_train=64,
-            num_eval=32,
-            input_size=input_size,
-            seed=seed,
-        )
-
-    train_loader: DataLoader[tuple[Tensor, Tensor]] = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True  # type: ignore[arg-type]
-    )
-    eval_loader: DataLoader[tuple[Tensor, Tensor]] = DataLoader(
-        eval_ds, batch_size=batch_size, shuffle=False  # type: ignore[arg-type]
-    )
-
-    specs = list(variants) if variants is not None else build_five_way_variants(
-        widths=widths,
-        depths=depths,
-        input_size=input_size,
-    )
-    results: list[VariantResult] = []
-
-    for spec in specs:
-        seed_everything(seed)
-        backbone = FLAREBackbone(spec.config)
-        clf = ForensicClassifier(backbone).to(device)
-        params = sum(p.numel() for p in clf.parameters())
-        opt = torch.optim.AdamW(clf.parameters(), lr=lr, weight_decay=1e-4)
-
-        clf.train()
-        for _ in range(epochs):
-            for xb, yb in train_loader:
-                xb, yb = xb.to(device), yb.to(device)
-                opt.zero_grad(set_to_none=True)
-                loss = F.cross_entropy(clf(xb), yb)
-                loss.backward()
-                opt.step()
-
-        clf.eval()
-        clf.backbone.switch_to_deploy(input_size=input_size)
-        fp32_auc, fp32_eer, fp32_acc = _evaluate_classifier(clf, eval_loader, device)
-
-        int8_nf_auc: float | None = None
-        int8_zs_auc: float | None = None
-        if eval_ptq:
-            calib_batch, _ = next(iter(train_loader))
-            ptq_nf = build_ptq_model(clf.cpu(), calib_batch.cpu(), zero_sum_fix=False)
-            ptq_zs = build_ptq_model(clf.cpu(), calib_batch.cpu(), zero_sum_fix=True)
-            int8_nf_auc, _, _ = _evaluate_classifier(ptq_nf, eval_loader, torch.device("cpu"))
-            int8_zs_auc, _, _ = _evaluate_classifier(ptq_zs, eval_loader, torch.device("cpu"))
-
-        results.append(
-            VariantResult(
-                name=spec.name,
-                params=params,
-                fp32_auc=fp32_auc,
-                fp32_eer=fp32_eer,
-                fp32_acc=fp32_acc,
-                int8_no_fix_auc=int8_nf_auc,
-                int8_zero_sum_auc=int8_zs_auc,
-            )
-        )
-
+    """Single-seed entry point kept for backward compatibility; see run_phase0."""
+    results, _ = run_phase0(seeds=(seed,), input_size=input_size, widths=widths, depths=depths,
+                            epochs=epochs, batch_size=batch_size, lr=lr, train_dir=train_dir,
+                            eval_dir=eval_dir, variants=variants, eval_ptq=eval_ptq)
     return results
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 0 5-way operator micro-ablation runner.")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42, help="single seed (ignored if --seeds is given)")
+    parser.add_argument("--seeds", type=int, nargs="+", default=None,
+                        help="seeds for the verdict (>= 2 required to pass; 3 recommended)")
     parser.add_argument("--size", type=int, default=224)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-3)
-    parser.add_argument("--train-dir", type=Path, default=None, help="FF++ c23 / SBI train ImageFolder.")
-    parser.add_argument("--eval-dir", type=Path, default=None, help="Celeb-DF v2 zero-shot ImageFolder.")
+    parser.add_argument("--train-dir", type=Path, default=None, help="FF++ c23 / SBI train folder (real/ and fake/).")
+    parser.add_argument("--eval-dir", type=Path, default=None, help="Celeb-DF v2 zero-shot folder (real/ and fake/).")
+    parser.add_argument("--real-dirs", nargs="*", default=[], help="extra folder names meaning real")
+    parser.add_argument("--fake-dirs", nargs="*", default=[], help="extra folder names meaning fake")
+    parser.add_argument("--val-fraction", type=float, default=0.1, help="source videos held out for epoch choice")
+    parser.add_argument("--match-params", action="store_true", help="rescale widths to match parameter counts")
+    parser.add_argument("--margin", type=float, default=0.015, help="AGENT.md pass margin (AUC)")
+    parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--eval-ptq", action="store_true", help="Also measure INT8 PTQ AUC with/without fix.")
     parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
 
-    results = run_five_way_ablation(
-        seed=args.seed,
+    results, verdict = run_phase0(
+        seeds=args.seeds or [args.seed],
         input_size=(args.size, args.size),
         epochs=args.epochs,
         batch_size=args.batch_size,
@@ -369,22 +528,36 @@ def main() -> None:
         train_dir=args.train_dir,
         eval_dir=args.eval_dir,
         eval_ptq=args.eval_ptq,
+        match_params=args.match_params,
+        val_fraction=args.val_fraction,
+        real_dirs=args.real_dirs,
+        fake_dirs=args.fake_dirs,
+        num_workers=args.num_workers,
+        margin=args.margin,
     )
 
     print("=== Phase 0: 5-Way Operator Micro-Ablation ===")
-    header = f"{'Variant':<30} {'Params':>10} {'AUC':>8} {'EER':>8} {'Acc':>8}"
+    header = f"{'Variant':<30} {'Seed':>5} {'Params':>10} {'AUC':>8} {'EER':>8} {'Acc':>8} {'Level':>6}"
     if args.eval_ptq:
         header += f" {'INT8(nf)':>9} {'INT8(zs)':>9}"
     print(header)
     for r in results:
-        row = f"{r.name:<30} {r.params:>10,} {r.fp32_auc:>8.4f} {r.fp32_eer:>8.4f} {r.fp32_acc:>8.4f}"
+        row = (f"{r.name:<30} {r.seed!s:>5} {r.params:>10,} {r.fp32_auc:>8.4f} {r.fp32_eer:>8.4f} "
+               f"{r.fp32_acc:>8.4f} {r.level:>6}")
         if args.eval_ptq:
             row += f" {r.int8_no_fix_auc or 0.0:>9.4f} {r.int8_zero_sum_auc or 0.0:>9.4f}"
         print(row)
+    if verdict is not None:
+        status = "PASS" if verdict.passed else "PIVOT"
+        print(f"\nVerdict: {status}  best {verdict.best_candidate} vs {verdict.best_rival}: "
+              f"dAUC = {verdict.diff_mean:+.4f} (95% CI {verdict.diff_ci[0]:+.4f}, {verdict.diff_ci[1]:+.4f}), "
+              f"margin {verdict.margin}, seeds {verdict.seeds}. {verdict.note}")
 
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(json.dumps([asdict(r) for r in results], indent=2))
+        payload = {"results": [asdict(r) for r in results],
+                   "verdict": asdict(verdict) if verdict is not None else None}
+        args.output_json.write_text(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":
