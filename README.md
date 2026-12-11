@@ -35,29 +35,41 @@ Given input $x \in \mathbb{R}^{B \times C \times H \times W}$:
 ```text
 FLARE/
 ├── AGENT.md                        # Engineering invariants, roadmap, and Git policies
-├── pyproject.toml                  # Package & pytest configuration
+├── pyproject.toml                  # Package & pytest configuration (extras: dev, data)
 ├── flare/
 │   ├── utils.py                    # Deterministic seeding (seed_everything)
 │   ├── models/
 │   │   ├── ops.py                  # BiasFreeBatchNorm2d, RepZeroDCConv, RepSoftmaxLPConv, HPEnergyContrastGate, FLAREv2Op
 │   │   ├── flare_block.py          # ConvBNAct, FLAREv2Block
-│   │   └── backbone.py             # 4-stage FLAREBackbone (strides 4, 8, 16, 32)
+│   │   ├── backbone.py             # 4-stage FLAREBackbone (strides 4, 8, 16, 32), stem_type flag
+│   │   ├── stem.py                 # ForensicStem: RGB + fixed SRM + learned zero-DC
+│   │   ├── neck.py                 # Depthwise PAN-lite + stride-4 trace/boundary branch
+│   │   ├── head.py                 # Anchor-free decoupled head (DFL box, obj, type, mask + boundary)
+│   │   └── flare_det.py            # FLARE-Det assembly, P2 HP trace shortcut, gate attention
 │   ├── baselines/
 │   │   ├── gates.py                # SE, ECA, CBAM, ConAM, MeanContrastGate
 │   │   └── wrappers.py             # Unified P2-P5 wrappers (YOLOv8n, MobileViTv2, EdgeNeXt, MkfaNet)
+│   ├── datasets/                   # (not data/: .gitignore excludes every data/ directory)
+│   │   ├── store.py                # Frames from the S-MSDT face store (same faces/splits as the TMLR study)
+│   │   ├── sbi.py                  # Frame-level self-blended images + blend masks
+│   │   └── augment.py              # JPEG / resize / blur / noise / flip
+│   ├── det/
+│   │   ├── boxes.py, assigner.py   # Anchors, IoU/CIoU, task-aligned assigner
+│   │   ├── losses.py               # Varifocal/focal, CIoU + DFL, BCE + Dice, aux gate loss
+│   │   ├── postprocess.py          # DFL decode + NMS (outside the exported graph)
+│   │   ├── metrics.py              # mAP@50, mAP@50:95, mask IoU, boundary F1
+│   │   ├── datasets.py             # OpenForensics (COCO JSON) + synthetic SBI multi-face scenes
+│   │   └── train_det.py            # FLARE-Det training / validation CLI
 │   ├── analysis/
 │   │   ├── int8_dc_check.py        # PTQ INT8 DC-leakage & zero-sum integer rounding fix
 │   │   ├── spectral_probe.py       # Radially averaged 2D FFT power spectrum across P2-P5
-│   │   └── micro_ablation.py       # Phase 0 5-way operator micro-ablation & PTQ AUC runner
+│   │   ├── linear_probe.py         # Frozen-feature generator-ID probe per stage (Suite 1)
+│   │   ├── micro_ablation.py       # Phase 0 5-way operator micro-ablation & PTQ AUC runner
+│   │   └── ablation_protocol.py    # Explicit labels, video splits, param matching, pass/pivot verdict
 │   └── export/
-│       ├── to_onnx.py              # Fold + static opset-17 ONNX export + op whitelist check
+│       ├── to_onnx.py              # Fold + static opset-17 ONNX export (backbone and FLARE-Det) + whitelist
 │       └── trt_bench.py            # TensorRT FP16/INT8 & ORT/PyTorch latency + gate share profiler
-└── tests/
-    ├── test_fold_equiv.py          # Train vs. folded deploy numerical equivalence (< 1e-5)
-    ├── test_zero_dc.py             # Zero-DC invariant (< 1e-6) & INT8 zero-sum rounding fix
-    ├── test_onnx_ops.py            # Static opset-17 ONNX export & op-whitelist checks
-    ├── test_step3_tools.py         # Spectral probe, Plain-RepDW, and benchmark profiler checks
-    └── test_phase0_baselines.py    # Baseline gates, backbone wrappers, and 5-way ablation checks
+└── tests/                          # 127 tests (see below)
 ```
 
 ---
@@ -66,9 +78,9 @@ FLARE/
 
 | Phase | Scope | Current Status |
 |---|---|---|
-| **Phase 0: 1-Week Kill-Test (Days 1–7)** | Fold equivalence & zero-DC tests (Days 1–2); TensorRT FP16/INT8 latency profile (Day 3); 5-way operator micro-ablation on FF++/SBI $\to$ Celeb-DF v2 (Days 4–6); spectral probe & INT8 DC-leakage test (Day 7). | **Code & unit tests passing locally (68/68).** CPU ORT profiling indicates `stage_end` / `p2_p3` gate placement cuts gate share (`20.06%` / `23.87%` vs. `46.16%` for `all`). Real CUDA/TensorRT latency & FF++/Celeb-DF v2 AUC runs pending GPU + datasets. |
-| **Phase 1: Literature & Benchmark Lock (Week 2)** | 2024–2026 prior-art sweep; freeze OpenForensics, FF++ (c23), SBI, Celeb-DF v2, DFDC, WildDeepfake, DF40 pipelines and baseline schedules. | Baseline gates (`SE`, `ECA`, `CBAM`, `ConAM`, `MeanContrastGate`) and backbone wrappers (`YOLOv8n`, `MobileViTv2`, `EdgeNeXt`, `MkfaNet`) implemented; dataset pipelines pending. |
-| **Phase 2: Full `FLARE-Det` & Suites 1–4 (Weeks 3–6)** | Build `stem.py` (RGB + SRM + zero-DC), `neck.py` (PAN-lite + P2 HP trace shortcut), `head.py` (anchor-free obj/box/cls/boundary), `flare_det.py`, and run diagnostic, grounding, cross-generator, and TensorRT suites. | Pending Phase 0 GPU/dataset validation. |
+| **Phase 0: 1-Week Kill-Test (Days 1–7)** | Fold equivalence & zero-DC tests (Days 1–2); TensorRT FP16/INT8 latency profile (Day 3); 5-way operator micro-ablation on FF++/SBI $\to$ Celeb-DF v2 (Days 4–6); spectral probe & INT8 DC-leakage test (Day 7). | **Code ready; results pending GPU + datasets.** CPU ORT profiling indicates `stage_end` / `p2_p3` gate placement cuts gate share (`20.06%` / `23.87%` vs. `46.16%` for `all`). The micro-ablation now reads the S-MSDT store, uses explicit real/fake labels, multiple seeds, matched parameters and prints the AGENT.md PASS/PIVOT verdict. |
+| **Phase 1: Literature & Benchmark Lock (Week 2)** | 2024–2026 prior-art sweep; freeze OpenForensics, FF++ (c23), SBI, Celeb-DF v2, DFDC, WildDeepfake, DF40 pipelines and baseline schedules. | Baseline gates and backbone wrappers implemented. Data: S-MSDT store reader, frame SBI, augmentations, OpenForensics loader, SBI multi-face scenes. Still to do: DFDC, WildDeepfake, DF40 indices; YOLO11n, RepViT, EfficientViT-B0 wrappers; prior-art sweep. |
+| **Phase 2: Full `FLARE-Det` & Suites 1–4 (Weeks 3–6)** | Build `stem.py` (RGB + SRM + zero-DC), `neck.py` (PAN-lite + P2 HP trace shortcut), `head.py` (anchor-free obj/box/cls/boundary), `flare_det.py`, and run diagnostic, grounding, cross-generator, and TensorRT suites. | Code ready (stem, neck, head, assembly, losses, assigner, metrics, training, linear probe); **merge after the Phase 0 gate passes** (AGENT.md §3). Experiments pending. |
 | **Phase 3: Ablations & TMLR Manuscript (Weeks 7–9)** | Single-variable ablation matrix (frequency split, gate mechanism, gate placement, detector components, FP32/FP16/INT8 quantization) and TMLR paper artifact. | Pending Phase 2. |
 
 ---
@@ -79,9 +91,9 @@ FLARE/
 ```bash
 python -m pytest tests/ -v
 ```
-**Latest Verified Result (branch `feat/flare-v2-ops`):**
-- `python -m pytest tests/ -v`: **68 passed in 34.21s** (0 failures, 0 warnings).
-  - Covers train-vs-deploy equivalence (`< 1e-5`), strict zero-DC (`< 1e-6`), static opset-17 ONNX export at `224x224` and `512x512` with op-whitelist validation, INT8 zero-sum integer rounding correction, radial 2D FFT spectral probes, baseline gates, and backbone wrappers.
+**Latest verified result:** **127 passed** on CPU (PyTorch 2.15, ONNX Runtime 1.29), across the stacked branches `fix/ablation-protocol` → `feat/store-datasets` → `feat/linear-probe` → `feat/forensic-stem` → `feat/flare-det` → `feat/det-training` → `docs/flare-det-status`.
+  - Train-vs-deploy equivalence (`< 1e-5`), strict zero-DC (`< 1e-6`), opset-17 ONNX export under the strict whitelist for the backbone, the forensic stem and the full FLARE-Det, INT8 zero-sum rounding, spectral and linear probes, baseline gates and wrappers, Phase 0 protocol (labels, video splits, verdict), store/SBI datasets, assigner, losses, AP / mask IoU / boundary F1, OpenForensics parsing, and a training-loop smoke run.
+  - Not covered by tests: TensorRT engines, GPU training, and any real-dataset number.
 
 ### Run Phase 0 Profiling & Analysis Scripts
 ```bash
@@ -95,6 +107,26 @@ python -m flare.analysis.spectral_probe --size 224 --compare-repdw --seed 42
 python -m flare.export.trt_bench --backend ort --size 224 --gate-placement stage_end --seed 42
 python -m flare.export.trt_bench --backend trt --precision fp16 --size 224 --gate-placement stage_end --seed 42
 
-# 5-way Phase 0 micro-ablation (pass --train-dir and --eval-dir for FF++/SBI -> Celeb-DF v2)
-python -m flare.analysis.micro_ablation --train-dir <FF++_or_SBI_dir> --eval-dir <CelebDF_v2_dir> --size 224 --epochs 20 --eval-ptq --seed 42
+# 5-way Phase 0 micro-ablation from the S-MSDT face store (3 seeds, matched params, PASS/PIVOT verdict)
+python -m flare.analysis.micro_ablation --index <smsdt>/data/splits/index.csv --store <smsdt>/data/store \
+    --train-methods <FF++ method names in index.csv> --eval-index <celebdf index.csv> --eval-store <celebdf store> \
+    --eval-methods <Celeb-DF method names> --size 224 --epochs 20 --seeds 42 43 44 --match-params \
+    --eval-ptq --save-dir runs/phase0 --output-json runs/phase0/results.json
+# (or image folders with real/ and fake/ sub-folders: --train-dir <dir> --eval-dir <dir>)
+# pure-SBI training instead of FF++ fakes: add --sbi 0.5
+
+# Generator-ID linear probe per stage (Suite 1) on a trained Phase 0 model
+python -m flare.analysis.linear_probe --backbone flare --ckpt runs/phase0/flare_hp_energy_softmax_lp_seed42.pt \
+    --index <index.csv> --store <store> --split test --output-json runs/probe_flare.json
+```
+
+### FLARE-Det (after the Phase 0 gate)
+```bash
+# Synthetic multi-face SBI scenes from the S-MSDT store
+python -m flare.det.train_det --data sbi_scenes --index <index.csv> --store <store> --size 512 --epochs 30 --amp --out runs/det_sbi
+# OpenForensics, every face classified real/fake
+python -m flare.det.train_det --data openforensics --classes real_fake --train-ann Train_poly.json --train-images Train \
+    --val-ann Val_poly.json --val-images Val --size 512 --epochs 30 --amp --out runs/det_of
+# Export the folded detector (raw head maps; DFL decode + NMS run in flare.det.postprocess)
+python -m flare.export.to_onnx --det-ckpt runs/det_of/best.pt --height 512 --width 512 --output runs/det_of/flare_det_512.onnx
 ```

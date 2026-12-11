@@ -194,3 +194,25 @@ def test_sbi_scene_dataset_and_training_smoke(tmp_path):
                       "--epochs", "1", "--batch-size", "2", "--scenes-per-epoch", "4", "--val-scenes", "2",
                       "--num-workers", "0", "--out", str(tmp_path / "run")])
     assert len(res["history"]) == 1 and "mAP50" in res["history"][0]
+
+
+def test_det_checkpoint_roundtrip_and_cli_export(tmp_path):
+    import subprocess
+    import sys
+    from dataclasses import asdict
+
+    from flare.models.flare_det import load_det_checkpoint
+
+    det = _det(n_types=2)
+    ck = tmp_path / "best.pt"
+    torch.save({"model": det.state_dict(), "config": asdict(det.config)}, ck)
+    det2 = load_det_checkpoint(str(ck))
+    x = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        a, b = det.eval().forward_export(x), det2.forward_export(x)
+    assert all(torch.equal(u, v) for u, v in zip(a, b))
+    out = tmp_path / "det.onnx"
+    r = subprocess.run([sys.executable, "-m", "flare.export.to_onnx", "--det-ckpt", str(ck), "--height", "64",
+                        "--width", "64", "--output", str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert out.exists() and "seg_s4" in r.stdout
