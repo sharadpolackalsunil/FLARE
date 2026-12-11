@@ -247,7 +247,12 @@ def benchmark_trt(
 
         logger = trt.Logger(trt.Logger.WARNING)
         builder = trt.Builder(logger)
-        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+        network_flags = (
+            1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+            if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH")
+            else 0
+        )
+        network = builder.create_network(network_flags)
         parser = trt.OnnxParser(network, logger)
         if not parser.parse_from_file(str(onnx_path)):
             errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
