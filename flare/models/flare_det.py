@@ -1,0 +1,157 @@
+"""FLARE-Det: forensic stem + FLARE backbone + PAN-lite neck + anchor-free head (AGENT.md Phase 2).
+
+Single pass over a full frame: per-cell forgery objectness, boxes (DFL), forgery type,
+and a stride-4 blending-boundary map. The P2 trace shortcut routes the high-pass path of
+the last stride-4 FLARE block to the boundary branch. Contrast-gate attention maps can be
+returned for the optional auxiliary mask supervision.
+
+The stages are run block by block through :func:`block_forward_ex`, which reproduces
+``FLAREv2Block.forward`` exactly while also returning the HP map and the HP gate
+attention, so the backbone modules (and their checkpoints) are reused unchanged.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Literal
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+from flare.models.backbone import FLAREBackbone, FLAREBackboneConfig
+from flare.models.flare_block import FLAREv2Block
+from flare.models.head import FLAREDetHead
+from flare.models.neck import PANLiteNeck
+from flare.models.ops import FLAREv2Op, HPEnergyContrastGate
+
+TYPE_NAMES_DEFAULT = ("face_swap", "reenactment", "gan", "diffusion_edit", "inpainting")
+
+
+def block_forward_ex(block: FLAREv2Block, x: Tensor) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    """(block output, HP map or None, HP gate attention a_hp or None); identical output to block(x)."""
+    op = block.op
+    hp = a_hp = None
+    if isinstance(op, FLAREv2Op):
+        hp = op.hp_conv(x)
+        lp = op.lp_conv(x)
+        if op.gate is None:
+            y = hp + lp
+        elif isinstance(op.gate, HPEnergyContrastGate):
+            a_hp, a_lp = op.gate(hp)
+            y = (1.0 + a_hp) * hp + (1.0 + a_lp) * lp
+        else:
+            y = op.gate(x, hp, lp)
+    else:
+        y = op(x)
+    y = block.act(block.expand(y))
+    y = block.project(y)
+    if block.project_bn is not None:
+        y = block.project_bn(y)
+    return x + y, hp, a_hp
+
+
+@dataclass
+class FLAREDetConfig:
+    backbone: FLAREBackboneConfig = field(default_factory=lambda: FLAREBackboneConfig(stem_type="forensic"))
+    neck_width: int = 64
+    boundary_width: int = 32
+    head_width: int = 64
+    n_types: int = 0                     # 0 = objectness only (real/fake), no type branch
+    reg_max: int = 16
+    trace_shortcut: bool = True          # ablation: P2 HP trace (True) vs full P2 features (False)
+    boundary_head: bool = True           # ablation: boundary map on/off
+    return_gate_attention: bool = False  # for the optional auxiliary gate-mask loss
+    act: Literal["hardswish", "relu"] = "hardswish"
+
+
+class FLAREDet(nn.Module):
+    STRIDES = (8, 16, 32)
+
+    def __init__(self, config: FLAREDetConfig | None = None, *, deploy: bool = False) -> None:
+        super().__init__()
+        self.config = config or FLAREDetConfig()
+        cfg = self.config
+        if cfg.trace_shortcut and cfg.backbone.op_mode != "flare":
+            raise ValueError("trace_shortcut needs op_mode='flare' (the RepDW op has no HP path)")
+        self.backbone = FLAREBackbone(cfg.backbone, deploy=deploy)
+        c = self.backbone.out_channels
+        self.neck = PANLiteNeck(c, width=cfg.neck_width, trace_channels=c[0], boundary_width=cfg.boundary_width,
+                                act=cfg.act, deploy=deploy)
+        self.head = FLAREDetHead(self.neck.out_channels, n_types=cfg.n_types, reg_max=cfg.reg_max,
+                                 width=cfg.head_width, act=cfg.act, deploy=deploy)
+        self.deploy = deploy
+
+    # ------------------------------------------------------------------
+    def backbone_forward(self, x: Tensor):
+        """(P2, P3, P4, P5), the P2 trace, and HP gate attentions (stage, block, a_hp)."""
+        bb = self.backbone
+        feat = bb.stem(x)
+        outs: list[Tensor] = []
+        trace: Tensor | None = None
+        gates: list[tuple[int, int, Tensor]] = []
+        for si, stage in enumerate(bb.stages):
+            if si > 0:
+                feat = bb.downsamplers[si - 1](feat)
+            for bi, block in enumerate(stage):  # type: ignore[arg-type]
+                feat, hp, a_hp = block_forward_ex(block, feat)
+                if si == 0 and bi == len(stage) - 1:  # type: ignore[arg-type]
+                    trace = hp
+                if a_hp is not None and self.config.return_gate_attention:
+                    gates.append((si, bi, a_hp))
+            outs.append(feat)
+        if not self.config.trace_shortcut or trace is None:
+            trace = outs[0]
+        return tuple(outs), trace, gates
+
+    def forward(self, x: Tensor):
+        """Training/eval form: dict with per-level (box, obj, cls), boundary logits, gate maps."""
+        (p2, p3, p4, p5), trace, gates = self.backbone_forward(x)
+        b4, n3, n4, n5 = self.neck(trace, p3, p4, p5)
+        levels, boundary = self.head(b4, (n3, n4, n5))
+        out = {"levels": levels, "boundary": boundary if self.config.boundary_head else None, "strides": self.STRIDES}
+        if self.config.return_gate_attention:
+            out["gates"] = gates
+        return out
+
+    def forward_export(self, x: Tensor) -> tuple[Tensor, ...]:
+        """Flat tuple for ONNX: (box3, obj3, [cls3], box4, obj4, [cls4], box5, obj5, [cls5], boundary)."""
+        out = self.forward(x)
+        flat: list[Tensor] = []
+        for box, obj, cls in out["levels"]:
+            flat += [box, obj] + ([cls] if cls is not None else [])
+        if out["boundary"] is not None:
+            flat.append(out["boundary"])
+        return tuple(flat)
+
+    def switch_to_deploy(self, input_size: tuple[int, int] | None = None) -> None:
+        if self.deploy:
+            return
+        self.backbone.switch_to_deploy(input_size=input_size)
+        self.neck.switch_to_deploy()
+        self.head.switch_to_deploy()
+        self.deploy = True
+
+    def config_dict(self) -> dict:
+        return asdict(self.config)
+
+
+class ExportWrapper(nn.Module):
+    """nn.Module whose forward is FLAREDet.forward_export (for torch.onnx.export)."""
+
+    def __init__(self, det: FLAREDet) -> None:
+        super().__init__()
+        self.det = det
+
+    def forward(self, x: Tensor) -> tuple[Tensor, ...]:
+        return self.det.forward_export(x)
+
+
+def count_params(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
+
+
+def _check_shapes(det: FLAREDet, size: int = 64) -> None:  # pragma: no cover - debugging aid
+    out = det(torch.randn(1, 3, size, size))
+    for (b, o, c), s in zip(out["levels"], det.STRIDES):
+        assert b.shape[-1] == size // s
