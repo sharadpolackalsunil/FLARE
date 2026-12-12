@@ -1,0 +1,170 @@
+"""Train and evaluate FLARE-Det (AGENT.md Phase 2, Suite 2).
+
+    # Synthetic SBI multi-face scenes from the S-MSDT store (no extra labels needed)
+    python -m flare.det.train_det --data sbi_scenes --index data/splits/index.csv --store data/store \
+        --size 512 --epochs 30 --seed 42 --out runs/flare_det_sbi
+
+    # OpenForensics (COCO-format annotations), every face classified real/fake
+    python -m flare.det.train_det --data openforensics --train-ann Train_poly.json --train-images Train \
+        --val-ann Val_poly.json --val-images Val --classes real_fake --size 512 --epochs 30 --seed 42
+
+The checkpoint with the best validation mAP@50:95 is kept; validation never uses the
+test split. Use flare.export.to_onnx.export_det_to_onnx on the saved model for edge runs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from flare.det.datasets import CLASS_SETS, OpenForensicsDataset, SBISceneDataset, collate
+from flare.det.losses import DetLoss, LossWeights
+from flare.det.metrics import detection_map, segmentation_scores
+from flare.det.postprocess import decode, seg_probs
+from flare.models.backbone import FLAREBackboneConfig
+from flare.models.flare_det import FLAREDet, FLAREDetConfig, count_params
+from flare.utils import seed_everything
+
+
+@torch.no_grad()
+def evaluate(model: FLAREDet, loader: DataLoader, device: torch.device, reg_max: int, image_hw: tuple[int, int],
+             conf_thr: float = 0.01) -> dict[str, float]:
+    model.eval()
+    preds, gts, pm, gm = [], [], [], []
+    for x, targets in loader:
+        out = model(x.to(device))
+        for d, t in zip(decode(out, reg_max, image_hw, conf_thr=conf_thr), targets):
+            preds.append({"boxes": d.boxes.cpu().numpy(), "scores": d.scores.cpu().numpy(),
+                          "labels": d.labels.cpu().numpy()})
+            gts.append({"boxes": t["boxes"].numpy(), "labels": t["labels"].numpy()})
+        probs = seg_probs(out, image_hw)
+        if "mask" in probs:
+            for p, t in zip(probs["mask"], targets):
+                pm.append(p)
+                gm.append(t["mask"].numpy())
+    res = detection_map(preds, gts)
+    if pm:
+        res.update(segmentation_scores(pm, gm))
+    return res
+
+
+def build_data(a, classes):
+    if a.data == "sbi_scenes":
+        tr = SBISceneDataset(a.index, a.store, "train", size=a.size, classes=classes, length=a.scenes_per_epoch,
+                             train=True, seed=a.seed, methods=a.methods)
+        va = SBISceneDataset(a.index, a.store, "val", size=a.size, classes=classes, length=a.val_scenes,
+                             train=False, seed=a.seed + 1, methods=a.methods)
+    else:
+        tr = OpenForensicsDataset(a.train_ann, a.train_images, size=a.size, classes=classes, train=True, seed=a.seed)
+        va = OpenForensicsDataset(a.val_ann, a.val_images, size=a.size, classes=classes, train=False)
+    return tr, va
+
+
+def main(argv=None) -> dict:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--data", choices=["sbi_scenes", "openforensics"], required=True)
+    p.add_argument("--index"), p.add_argument("--store"), p.add_argument("--methods", nargs="*", default=None)
+    p.add_argument("--scenes-per-epoch", type=int, default=2000)
+    p.add_argument("--val-scenes", type=int, default=300)
+    p.add_argument("--train-ann"), p.add_argument("--train-images")
+    p.add_argument("--val-ann"), p.add_argument("--val-images")
+    p.add_argument("--classes", choices=list(CLASS_SETS), default="fake")
+    p.add_argument("--size", type=int, default=512)
+    p.add_argument("--widths", type=int, nargs=4, default=[32, 64, 128, 256])
+    p.add_argument("--depths", type=int, nargs=4, default=[2, 2, 4, 2])
+    p.add_argument("--stem", choices=["plain", "rgb_srm", "forensic"], default="forensic")
+    p.add_argument("--gate-type", default="hp_energy")
+    p.add_argument("--gate-placement", default="stage_end", choices=["all", "stage_end", "p2_p3"])
+    p.add_argument("--no-trace-shortcut", action="store_true")
+    p.add_argument("--no-boundary-head", action="store_true")
+    p.add_argument("--gate-aux", type=float, default=0.0, help="weight of the auxiliary gate-mask loss (0 = off)")
+    p.add_argument("--obj-loss", choices=["varifocal", "focal"], default="varifocal")
+    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--warmup-epochs", type=float, default=1.0)
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--amp", action="store_true")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out", type=Path, default=Path("runs/flare_det"))
+    p.add_argument("--max-steps", type=int, default=None, help="debug: stop after this many steps")
+    a = p.parse_args(argv)
+
+    seed_everything(a.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    classes = CLASS_SETS[a.classes]
+    n_types = len(classes) if len(classes) > 1 else 0
+    cfg = FLAREDetConfig(
+        backbone=FLAREBackboneConfig(widths=tuple(a.widths), depths=tuple(a.depths), stem_type=a.stem,
+                                     gate_type=a.gate_type, gate_placement=a.gate_placement, input_size=(a.size, a.size)),
+        n_types=n_types, trace_shortcut=not a.no_trace_shortcut, boundary_head=not a.no_boundary_head,
+        return_gate_attention=a.gate_aux > 0)
+    model = FLAREDet(cfg).to(device)
+    crit = DetLoss(reg_max=cfg.reg_max, n_types=n_types, weights=LossWeights(gate=a.gate_aux), obj_loss=a.obj_loss)
+
+    tr, va = build_data(a, classes)
+    gen = torch.Generator().manual_seed(a.seed)
+    tl = DataLoader(tr, batch_size=a.batch_size, shuffle=True, num_workers=a.num_workers, collate_fn=collate,
+                    generator=gen, drop_last=True)
+    vl = DataLoader(va, batch_size=a.batch_size, shuffle=False, num_workers=a.num_workers, collate_fn=collate)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
+    total = max(1, a.epochs * len(tl))
+    warm = int(a.warmup_epochs * len(tl))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (s + 1) / max(1, warm) if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm))))
+    scaler = torch.amp.GradScaler("cuda", enabled=a.amp and device.type == "cuda")
+
+    a.out.mkdir(parents=True, exist_ok=True)
+    print(f"FLARE-Det {count_params(model):,} params | train {len(tr)} | val {len(va)} | classes {classes}")
+    best, history, step = -1.0, [], 0
+    for epoch in range(a.epochs):
+        model.train()
+        t0, running, n_steps = time.time(), {}, 0
+        for x, targets in tl:
+            x = x.to(device)
+            with torch.autocast(device.type, enabled=a.amp and device.type == "cuda"):
+                out = model(x)
+            loss, parts = crit(out, targets, (a.size, a.size))
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            step += 1
+            n_steps += 1
+            for k, v in parts.items():
+                running[k] = running.get(k, 0.0) + v
+            if a.max_steps and step >= a.max_steps:
+                break
+        metrics = evaluate(model, vl, device, cfg.reg_max, (a.size, a.size))
+        rec = {"epoch": epoch, "time_s": round(time.time() - t0, 1),
+               **{f"loss_{k}": v / max(1, n_steps) for k, v in running.items()},
+               **metrics}
+        history.append(rec)
+        print(json.dumps(rec))
+        score = metrics.get("mAP50_95", float("nan"))
+        if np.isfinite(score) and score > best:
+            best = score
+            torch.save({"model": model.state_dict(), "config": asdict(cfg), "epoch": epoch, "metrics": metrics,
+                        "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}},
+                       a.out / "best.pt")
+        if a.max_steps and step >= a.max_steps:
+            break
+    (a.out / "history.json").write_text(json.dumps(history, indent=2))
+    return {"best_mAP50_95": best, "history": history}
+
+
+if __name__ == "__main__":
+    main()

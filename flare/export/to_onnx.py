@@ -188,8 +188,8 @@ def export_det_to_onnx(
     names = []
     for s in det.STRIDES:  # type: ignore[attr-defined]
         names += [f"box_s{s}", f"obj_s{s}"] + ([f"cls_s{s}"] if det.config.n_types > 0 else [])  # type: ignore[attr-defined]
-    if det.config.boundary_head:  # type: ignore[attr-defined]
-        names.append("boundary_s4")
+    if det.seg_names:  # type: ignore[attr-defined]
+        names.append("seg_s4")
     return export_backbone_to_onnx(ExportWrapper(det), output_path, input_size=input_size,
                                    opset_version=opset_version, strict_whitelist=strict_whitelist,
                                    verify_ort=verify_ort, output_names=names)

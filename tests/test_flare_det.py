@@ -55,14 +55,16 @@ def test_output_shapes_types_and_gates():
     out = det(torch.randn(2, 3, 128, 128))
     for (box, obj, cls), s in zip(out["levels"], det.STRIDES):
         assert box.shape == (2, 64, 128 // s, 128 // s) and obj.shape[1] == 1 and cls.shape[1] == 5
-    assert out["boundary"].shape == (2, 1, 32, 32)
+    assert out["seg"].shape == (2, 2, 32, 32) and out["seg_names"] == ("mask", "boundary")
     assert len(out["gates"]) == 5 and out["gates"][0][2].shape[1] == 16
 
 
 def test_ablation_switches():
-    off = _det(trace_shortcut=False, boundary_head=False)
+    off = _det(trace_shortcut=False, boundary_head=False, mask_head=False)
     out = off(torch.randn(1, 3, 64, 64))
-    assert out["boundary"] is None
+    assert out["seg"] is None and out["seg_names"] == ()
+    only_b = _det(mask_head=False)(torch.randn(1, 3, 64, 64))
+    assert only_b["seg"].shape[1] == 1 and only_b["seg_names"] == ("boundary",)
     with pytest.raises(ValueError, match="trace_shortcut"):
         FLAREDet(FLAREDetConfig(backbone=FLAREBackboneConfig(op_mode="repdw", use_zero_dc=False,
                                                              use_softmax_lp=False, gate_type="none")))
@@ -88,4 +90,4 @@ def test_fold_equivalence_and_onnx_whitelist():
     assert len(out) == 10 and det.deploy
     for a, b in zip(ref, out):
         assert (a - b).abs().max() < 1e-4
-    assert [o.name for o in model.graph.output][-1] == "boundary_s4"
+    assert [o.name for o in model.graph.output][-1] == "seg_s4"
