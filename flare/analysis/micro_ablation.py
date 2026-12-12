@@ -509,6 +509,17 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--train-dir", type=Path, default=None, help="FF++ c23 / SBI train folder (real/ and fake/).")
     parser.add_argument("--eval-dir", type=Path, default=None, help="Celeb-DF v2 zero-shot folder (real/ and fake/).")
+    store = parser.add_argument_group("S-MSDT face store (instead of --train-dir/--eval-dir)")
+    store.add_argument("--index", default=None, help="source index CSV, e.g. data/splits/index.csv")
+    store.add_argument("--store", default=None, help="source store root, e.g. data/store")
+    store.add_argument("--eval-index", default=None, help="target index CSV (Celeb-DF v2)")
+    store.add_argument("--eval-store", default=None, help="target store root (default: --store)")
+    store.add_argument("--train-methods", nargs="*", default=None, help="index 'method' values to train on")
+    store.add_argument("--eval-methods", nargs="*", default=None, help="index 'method' values to evaluate on")
+    store.add_argument("--eval-split", default="test")
+    store.add_argument("--frames-per-video", type=int, default=8)
+    store.add_argument("--sbi", type=float, default=0.0,
+                       help="> 0: train on real videos only, self-blending each with this probability")
     parser.add_argument("--real-dirs", nargs="*", default=[], help="extra folder names meaning real")
     parser.add_argument("--fake-dirs", nargs="*", default=[], help="extra folder names meaning fake")
     parser.add_argument("--val-fraction", type=float, default=0.1, help="source videos held out for epoch choice")
@@ -519,7 +530,19 @@ def main() -> None:
     parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
 
+    datasets = None
+    if args.index:
+        from flare.datasets.store import phase0_datasets_from_store
+
+        datasets = phase0_datasets_from_store(
+            index=args.index, store=args.store, eval_index=args.eval_index or args.index,
+            eval_store=args.eval_store or args.store, eval_split=args.eval_split,
+            train_methods=args.train_methods, eval_methods=args.eval_methods,
+            frames_per_video=args.frames_per_video, eval_frames_per_video=args.frames_per_video,
+            size=args.size, sbi=args.sbi, seed=(args.seeds or [args.seed])[0])
+
     results, verdict = run_phase0(
+        datasets=datasets,
         seeds=args.seeds or [args.seed],
         input_size=(args.size, args.size),
         epochs=args.epochs,
