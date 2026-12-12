@@ -10,6 +10,7 @@ from torch import Tensor
 
 from flare.models.flare_block import ConvBNAct, FLAREv2Block, OpMode
 from flare.models.ops import EnergyMode, GatePlacement, GateType
+from flare.models.stem import StemType, build_stem
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class FLAREBackboneConfig:
     gate_placement: GatePlacement = "all"
     op_mode: OpMode = "flare"
     input_size: tuple[int, int] | None = None
+    stem_type: StemType = "plain"
 
 
 def _resolve_block_gate(
@@ -84,25 +86,8 @@ class FLAREBackbone(nn.Module):
         self.deploy = deploy
         self.input_size = config.input_size
 
-        stem_mid = max(16, config.widths[0] // 2)
-        self.stem = nn.Sequential(
-            ConvBNAct(
-                config.in_channels,
-                stem_mid,
-                kernel_size=3,
-                stride=2,
-                act=config.act,
-                deploy=deploy,
-            ),
-            ConvBNAct(
-                stem_mid,
-                config.widths[0],
-                kernel_size=3,
-                stride=2,
-                act=config.act,
-                deploy=deploy,
-            ),
-        )
+        self.stem = build_stem(config.stem_type, config.in_channels, config.widths[0],
+                               act=config.act, deploy=deploy)
 
         self.downsamplers = nn.ModuleList()
         self.stages = nn.ModuleList()
@@ -185,9 +170,12 @@ class FLAREBackbone(nn.Module):
         if target_size is not None:
             self._validate_input_size(target_size)
 
-        for layer in self.stem:
-            if isinstance(layer, ConvBNAct):
-                layer.switch_to_deploy()
+        if hasattr(self.stem, "switch_to_deploy"):
+            self.stem.switch_to_deploy()
+        else:
+            for layer in self.stem:
+                if isinstance(layer, ConvBNAct):
+                    layer.switch_to_deploy()
 
         for down in self.downsamplers:
             for layer in down:  # type: ignore[attr-defined]
