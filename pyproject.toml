@@ -20,6 +20,12 @@ dev = [
     "numpy>=1.24",
 ]
 
+data = [
+    "torchvision>=0.17",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.8",
+]
+
 [tool.setuptools.packages.find]
 include = ["flare*"]
 
