@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
@@ -350,21 +351,38 @@ def _train_variant(
     epochs: int,
     lr: float,
     device: torch.device,
+    tag: str = "",
+    verbose: bool = True,
 ) -> tuple[ForensicClassifier, int | None, float | None]:
-    """Train with cosine LR; keep the epoch with the best SOURCE-validation AUC."""
+    """Train with cosine LR; keep the epoch with the best SOURCE-validation AUC.
+
+    With ``verbose`` one line per epoch is printed: loss, source-val AUC, time, and the share
+    of the epoch spent waiting for data (high = data loading is the bottleneck, not the GPU).
+    """
     clf = ForensicClassifier(FLAREBackbone(spec.config)).to(device)
     opt = torch.optim.AdamW(clf.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * len(train_loader)))
     best_state, best_auc, best_epoch = None, None, None
     for epoch in range(epochs):
         clf.train()
+        t0 = time.perf_counter()
+        wait = 0.0
+        loss_sum, n_batches = 0.0, 0
+        t_fetch = time.perf_counter()
         for batch in train_loader:
-            xb, yb = batch[0].to(device), batch[1].to(device)
+            wait += time.perf_counter() - t_fetch
+            xb = batch[0].to(device, non_blocking=True)
+            yb = batch[1].to(device, non_blocking=True)
             opt.zero_grad(set_to_none=True)
             loss = F.cross_entropy(clf(xb), yb)
             loss.backward()
             opt.step()
             sched.step()
+            loss_sum += float(loss.detach())
+            n_batches += 1
+            t_fetch = time.perf_counter()
+        train_s = time.perf_counter() - t0
+        auc = None
         if val_loader is not None:
             sc, lab = _predict(clf, val_loader, device)
             if len(set(lab.tolist())) == 2:
@@ -372,6 +390,11 @@ def _train_variant(
                 if best_auc is None or auc > best_auc:
                     best_auc, best_epoch = auc, epoch
                     best_state = {k: v.detach().clone() for k, v in clf.state_dict().items()}
+        if verbose:
+            val_txt = f"{auc:.4f}" if auc is not None else "  n/a "
+            print(f"[{tag}] epoch {epoch + 1}/{epochs}  loss {loss_sum / max(1, n_batches):.4f}  "
+                  f"src-val AUC {val_txt}  train {train_s:.0f}s  data-wait {100 * wait / max(train_s, 1e-9):.0f}%  "
+                  f"total {time.perf_counter() - t0:.0f}s", flush=True)
     if best_state is not None:
         clf.load_state_dict(best_state)
     return clf, best_epoch, best_auc
@@ -398,6 +421,7 @@ def run_phase0(
     num_workers: int = 0,
     margin: float = 0.015,
     save_dir: Path | None = None,
+    verbose: bool = False,
 ) -> tuple[list[VariantResult], PhaseZeroVerdict | None]:
     """Train and evaluate the Phase 0 variants over several seeds and return the verdict.
 
@@ -424,10 +448,18 @@ def run_phase0(
     if match_params:
         specs = match_variant_params(specs)
 
+    # pin_memory speeds host->GPU copies; persistent workers stop Windows from re-spawning the
+    # worker processes (and re-importing torch) at the start of every epoch.
+    loader_kw = dict(num_workers=num_workers, pin_memory=device.type == "cuda",
+                     persistent_workers=num_workers > 0)
     eval_loader: DataLoader = DataLoader(eval_ds, batch_size=batch_size, shuffle=False,  # type: ignore[arg-type]
-                                         num_workers=num_workers)
+                                         **loader_kw)
     val_loader: DataLoader | None = (DataLoader(val_ds, batch_size=batch_size, shuffle=False,  # type: ignore[arg-type]
-                                                num_workers=num_workers) if val_ds is not None else None)
+                                                **loader_kw) if val_ds is not None else None)
+    if verbose:
+        n_val = len(val_ds) if val_ds is not None else 0  # type: ignore[arg-type]
+        print(f"Phase 0: {len(specs)} variants x {len(seeds)} seeds on {device} | train {len(train_ds)} "  # type: ignore[arg-type]
+              f"| source-val {n_val} | eval {len(eval_ds)} | {epochs} epochs", flush=True)
 
     results: list[VariantResult] = []
     per_seed_auc: dict[str, list[float]] = {s.name: [] for s in specs}
@@ -439,9 +471,10 @@ def run_phase0(
             seed_everything(int(seed))
             gen = torch.Generator().manual_seed(int(seed))
             train_loader: DataLoader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  # type: ignore[arg-type]
-                                                  generator=gen, num_workers=num_workers)
+                                                  generator=gen, **loader_kw)
             clf, best_epoch, val_auc = _train_variant(spec, train_loader, val_loader, val_vids,
-                                                      epochs=epochs, lr=lr, device=device)
+                                                      epochs=epochs, lr=lr, device=device,
+                                                      tag=f"{spec.name} seed {seed}", verbose=verbose)
             params = sum(p.numel() for p in clf.parameters())
             if save_dir is not None:  # train-form weights, loadable by linear/spectral probes
                 save_dir.mkdir(parents=True, exist_ok=True)
@@ -534,6 +567,7 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--eval-ptq", action="store_true", help="Also measure INT8 PTQ AUC with/without fix.")
     parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--quiet", action="store_true", help="no per-epoch progress lines")
     parser.add_argument("--save-dir", type=Path, default=None, help="save each trained variant (train-form weights)")
     args = parser.parse_args()
     seeds = args.seeds or ([args.seed] if args.seed is not None else [42, 43, 44])
@@ -566,6 +600,7 @@ def main() -> None:
         num_workers=args.num_workers,
         margin=args.margin,
         save_dir=args.save_dir,
+        verbose=not args.quiet,
     )
 
     print("=== Phase 0: 5-Way Operator Micro-Ablation ===")

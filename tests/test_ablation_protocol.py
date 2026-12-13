@@ -147,3 +147,23 @@ def test_cli_defaults_match_params_and_three_seeds(monkeypatch):
         ma.main()
         assert list(calls[-1]["seeds"]) == seeds
         assert calls[-1]["match_params"] is match
+
+
+def test_run_phase0_verbose_prints_epoch_progress(capsys):
+    """Per-epoch progress (loss, val AUC, data-wait share) so a long run is not silent."""
+    run_phase0(seeds=(1,), input_size=(64, 64), widths=(16, 32, 64, 128), depths=(1, 1, 1, 1),
+               epochs=2, verbose=True,
+               variants=build_five_way_variants(widths=(16, 32, 64, 128), depths=(1, 1, 1, 1),
+                                                input_size=(64, 64))[:1])
+    out = capsys.readouterr().out
+    assert "Phase 0: 1 variants x 1 seeds" in out
+    assert "[repdw seed 1] epoch 1/2" in out and "epoch 2/2" in out and "data-wait" in out
+
+
+def test_run_phase0_with_persistent_workers():
+    """num_workers > 0 uses persistent workers and pinned memory without changing results' shape."""
+    results, _ = run_phase0(seeds=(1,), input_size=(64, 64), widths=(16, 32, 64, 128), depths=(1, 1, 1, 1),
+                            epochs=1, num_workers=1,
+                            variants=build_five_way_variants(widths=(16, 32, 64, 128), depths=(1, 1, 1, 1),
+                                                             input_size=(64, 64))[:1])
+    assert len(results) == 1 and 0.0 <= results[0].fp32_auc <= 1.0
