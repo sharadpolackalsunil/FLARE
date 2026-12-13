@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from flare.models.backbone import FLAREBackbone, FLAREBackboneConfig
-from flare.models.ops import HPEnergyContrastGate
+from flare.models.ops import HPEnergyContrastGate, snap_zero_dc_kernels
 
 FORBIDDEN_ONNX_OPS: frozenset[str] = frozenset(
     {
@@ -159,6 +159,7 @@ def export_backbone_to_onnx(
     opset_version: int = NANO_OPSET,
     strict_whitelist: bool = True,
     verify_ort: bool = True,
+    fp16_zero_dc: bool = False,
 ) -> onnx.ModelProto:
     """Fold model for static resolution, export to ONNX, and verify op whitelist & numerics."""
     h, w = input_size
@@ -169,6 +170,10 @@ def export_backbone_to_onnx(
     if hasattr(model, "switch_to_deploy"):
         model.switch_to_deploy(input_size=input_size)
     verify_all_deployed(model)
+    if fp16_zero_dc:
+        # The Jetson Nano runs FP16 only. Store HP kernels as exact FP16 values with zero sum so
+        # TensorRT's weight cast cannot re-introduce a DC gain (issue #12).
+        snap_zero_dc_kernels(model, torch.float16)
 
     first_param = next(model.parameters(), None)
     device = first_param.device if first_param is not None else torch.device("cpu")
@@ -239,6 +244,9 @@ def main() -> None:
     parser.add_argument("--opset", type=int, default=NANO_OPSET,
                         help="ONNX opset (default 13: TensorRT 8.2 on the original Jetson Nano)")
     parser.add_argument("--no-verify-ort", action="store_true")
+    parser.add_argument("--no-fp16-zero-dc", action="store_true",
+                        help="skip snapping HP kernels to exact zero-sum FP16 values (on by default for "
+                             "FP16 TensorRT targets such as the Jetson Nano)")
     args = parser.parse_args()
 
     model = FLAREBackbone(FLAREBackboneConfig())
@@ -249,6 +257,7 @@ def main() -> None:
         batch_size=args.batch_size,
         opset_version=args.opset,
         verify_ort=not args.no_verify_ort,
+        fp16_zero_dc=not args.no_fp16_zero_dc,
     )
     ops = sorted({n.op_type for n in _iter_graph_nodes(onnx_model.graph)})
     print(f"Exported {args.output} (opset {args.opset}) successfully. Ops: {ops}")

@@ -86,6 +86,51 @@ def zero_dc_violation(weight: Tensor) -> float:
     return float((sums / scale).max().item())
 
 
+def zero_dc_cast(weight: Tensor, dtype: torch.dtype = torch.float16, iters: int = 8) -> Tensor:
+    """Round zero-DC depthwise kernels to ``dtype`` while keeping each channel's sum at zero.
+
+    A plain cast rounds every tap independently and re-introduces a DC gain (about 2e-4 of
+    the kernel's L1 gain for float16 on trained kernels). Here the float64 residual of the
+    cast is pushed, per channel, into the tap that can absorb it with the least rounding
+    (the one closest to the residual); repeating this shrinks the residual by roughly the
+    format's precision each pass. Returns values representable in ``dtype``, in ``dtype``.
+    """
+    if weight.dim() != 4:
+        raise ValueError(f"Expected (C, 1, kH, kW) weight, got {tuple(weight.shape)}.")
+    w64 = weight.detach().to(torch.float64)
+    w64 = w64 - w64.mean(dim=(-2, -1), keepdim=True)
+    q = w64.to(dtype)
+    c = q.shape[0]
+    flat_shape = (c, -1)
+    for _ in range(iters):
+        q64 = q.to(torch.float64).reshape(flat_shape)
+        residual = q64.sum(dim=1, keepdim=True)
+        if bool((residual == 0).all()):
+            break
+        idx = (q64 - residual).abs().argmin(dim=1, keepdim=True)
+        target = q64.gather(1, idx) - residual
+        q64 = q64.scatter(1, idx, target.to(dtype).to(torch.float64))
+        q = q64.reshape(q.shape).to(dtype)
+    return q
+
+
+def snap_zero_dc_kernels(model: nn.Module, dtype: torch.dtype = torch.float16) -> int:
+    """Make every deployed zero-DC HP kernel exactly representable in ``dtype`` with zero sum.
+
+    The weights stay in their original dtype (so PyTorch/ONNX/ORT still run in float32), but
+    each value is already a ``dtype`` number, so TensorRT's FP16 weight cast is exact and the
+    zero-DC invariant survives the engine build. Returns the number of kernels snapped.
+    """
+    n = 0
+    for m in model.modules():
+        if isinstance(m, RepZeroDCConv) and m.deploy and m.zero_dc:
+            w = m.reparam_conv.weight
+            with torch.no_grad():
+                w.copy_(zero_dc_cast(w, dtype).to(w.dtype))
+            n += 1
+    return n
+
+
 def fold_conv_bn_tensors(
     weight: Tensor,
     conv_bias: Tensor | None,
