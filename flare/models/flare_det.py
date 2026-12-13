@@ -15,7 +15,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
-import torch
 import torch.nn as nn
 from torch import Tensor
 
@@ -53,7 +52,10 @@ def block_forward_ex(block: FLAREv2Block, x: Tensor) -> tuple[Tensor, Tensor | N
 
 @dataclass
 class FLAREDetConfig:
-    backbone: FLAREBackboneConfig = field(default_factory=lambda: FLAREBackboneConfig(stem_type="forensic"))
+    # Gate once per stage: gating every block costs ~46% of latency (CPU ORT profile) and the
+    # gate's pooling/upsampling is memory-bound on the Jetson Nano (issue #14).
+    backbone: FLAREBackboneConfig = field(
+        default_factory=lambda: FLAREBackboneConfig(stem_type="forensic", gate_placement="stage_end"))
     neck_width: int = 64
     boundary_width: int = 32
     head_width: int = 64
@@ -104,8 +106,15 @@ class FLAREDet(nn.Module):
             trace = outs[0]
         return tuple(outs), trace, gates
 
+    def _check_input(self, x: Tensor) -> None:
+        h, w = int(x.shape[-2]), int(x.shape[-1])
+        if h % 32 or w % 32:
+            raise ValueError(f"FLARE-Det input must be divisible by 32 (strides up to 32), got {h}x{w}; "
+                             "letterbox/pad the frame, e.g. to 416x416.")
+
     def forward(self, x: Tensor):
         """Training/eval form: dict with per-level (box, obj, cls), boundary logits, gate maps."""
+        self._check_input(x)
         (p2, p3, p4, p5), trace, gates = self.backbone_forward(x)
         b4, n3, n4, n5 = self.neck(trace, p3, p4, p5)
         levels, boundary = self.head(b4, (n3, n4, n5))
@@ -150,8 +159,3 @@ class ExportWrapper(nn.Module):
 def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
-
-def _check_shapes(det: FLAREDet, size: int = 64) -> None:  # pragma: no cover - debugging aid
-    out = det(torch.randn(1, 3, size, size))
-    for (b, o, c), s in zip(out["levels"], det.STRIDES):
-        assert b.shape[-1] == size // s

@@ -89,3 +89,31 @@ def test_fold_equivalence_and_onnx_whitelist():
     for a, b in zip(ref, out):
         assert (a - b).abs().max() < 1e-4
     assert [o.name for o in model.graph.output][-1] == "boundary_s4"
+
+
+def test_default_detector_gates_once_per_stage():
+    """Default FLARE-Det gates only the last block of each stage (issue #14 latency)."""
+    from flare.models.ops import HPEnergyContrastGate
+
+    det = FLAREDet()
+    assert det.config.backbone.gate_placement == "stage_end"
+    gates = [m for m in det.backbone.modules() if isinstance(m, HPEnergyContrastGate)]
+    assert len(gates) == 4  # one per stage
+
+
+def test_input_not_divisible_by_32_raises_clear_error():
+    det = _det()
+    with pytest.raises(ValueError, match="divisible by 32"):
+        det(torch.randn(1, 3, 100, 100))
+
+
+def test_det_onnx_jetson_nano_opset13_static():
+    """Detector export for the Jetson Nano: opset 13, no run-time Shape ops, no HardSwish (issue #13)."""
+    det = _det(n_types=2)
+    _warm(det, size=128)
+    model = export_det_to_onnx(det, None, input_size=(416, 416), fp16_zero_dc=True)
+    assert model.opset_import[0].version == 13
+    ops = {n.op_type for n in model.graph.node}
+    assert "Shape" not in ops and "HardSwish" not in ops
+    for vi in list(model.graph.input) + list(model.graph.output):
+        assert all(d.dim_value > 0 for d in vi.type.tensor_type.shape.dim)

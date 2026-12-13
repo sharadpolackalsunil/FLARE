@@ -240,7 +240,7 @@ def export_det_to_onnx(
     det: nn.Module,
     output_path: str | Path | None = None,
     *,
-    input_size: tuple[int, int] = (512, 512),
+    input_size: tuple[int, int] = (416, 416),
     opset_version: int = NANO_OPSET,
     strict_whitelist: bool = True,
     verify_ort: bool = True,
