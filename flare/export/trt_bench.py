@@ -16,7 +16,7 @@ import onnx
 import torch
 import torch.nn as nn
 
-from flare.export.to_onnx import export_backbone_to_onnx, verify_all_deployed
+from flare.export.to_onnx import NANO_OPSET, export_backbone_to_onnx, verify_all_deployed
 from flare.models.backbone import FLAREBackbone, FLAREBackboneConfig
 from flare.models.ops import GatePlacement, HPEnergyContrastGate
 from flare.utils import seed_everything
@@ -239,9 +239,10 @@ def benchmark_trt(
             output_path=onnx_path,
             input_size=input_size,
             batch_size=batch_size,
-            opset_version=17,
+            opset_version=NANO_OPSET,
             strict_whitelist=True,
             verify_ort=False,
+            fp16_zero_dc=(precision == "fp16"),
         )
         gate_nodes, gate_outputs = identify_gate_onnx_nodes(onnx_model)
 
@@ -261,7 +262,10 @@ def benchmark_trt(
             config.set_flag(trt.BuilderFlag.FP16)
         elif precision == "int8":
             if not builder.platform_has_fast_int8:
-                raise RuntimeError("TensorRT INT8 requested, but platform lacks fast INT8 support.")
+                raise RuntimeError(
+                    "TensorRT INT8 requested, but platform lacks fast INT8 support "
+                    "(the original Jetson Nano, sm_53, is FP32/FP16 only; INT8 needs Xavier/Orin or newer)."
+                )
             config.set_flag(trt.BuilderFlag.INT8)
             config.set_flag(trt.BuilderFlag.FP16)
 
@@ -389,7 +393,7 @@ def benchmark_ort(
             output_path=onnx_path,
             input_size=input_size,
             batch_size=batch_size,
-            opset_version=17,
+            opset_version=NANO_OPSET,
             strict_whitelist=True,
             verify_ort=False,
         )
