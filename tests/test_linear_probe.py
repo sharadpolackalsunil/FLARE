@@ -59,7 +59,7 @@ def test_build_backbone_loads_micro_ablation_checkpoint(tmp_path):
     ck = tmp_path / "flare_hp_energy_softmax_lp_seed1.pt"
     assert ck.exists()
     bb = build_backbone("flare", 64, str(ck))
-    saved = torch.load(ck)["model"]
+    saved = torch.load(ck, map_location="cpu")["model"]
     assert torch.equal(bb.state_dict()["stem.0.conv.weight"], saved["backbone.stem.0.conv.weight"])
 
 
