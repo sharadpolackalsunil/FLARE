@@ -2,7 +2,13 @@
 
 Implements the zero-sum integer rounding fix for folded zero-DC high-pass kernels:
     K_hat_center <- K_hat_center - sum_{u,v} K_hat[u, v]
-and evaluates both DC leakage on constant/DC-shifted inputs and PTQ classification accuracy
+
+NOTE: TensorRT INT8 is not available on the original Jetson Nano (Maxwell, sm_53: FP32/FP16
+only). For the Nano, the deployed check is the FP16 zero-sum cast in
+``flare.models.ops.zero_dc_cast`` / ``snap_zero_dc_kernels`` (used by the ONNX export). This
+module remains for INT8 targets such as Jetson Orin.
+
+It also evaluates both DC leakage on constant/DC-shifted inputs and PTQ classification accuracy
 with and without the rounding correction.
 """
 
