@@ -123,3 +123,27 @@ def test_run_phase0_two_seeds_synthetic_end_to_end():
                                   depths=(1, 1, 1, 1), epochs=1, batch_size=16)
     assert len(results) == 10 and {r.seed for r in results} == {1, 2}
     assert verdict is not None and verdict.seeds == 2
+
+
+def test_cli_defaults_match_params_and_three_seeds(monkeypatch):
+    """The CLI defaults to parameter matching and 3 seeds (issue #11)."""
+    import sys
+
+    import flare.analysis.micro_ablation as ma
+
+    calls = []
+
+    def fake_run_phase0(**kw):
+        calls.append(kw)
+        return [], None
+
+    monkeypatch.setattr(ma, "run_phase0", fake_run_phase0)
+    for argv, seeds, match in [
+        ([], [42, 43, 44], True),
+        (["--seed", "7"], [7], True),
+        (["--seeds", "1", "2", "--no-match-params"], [1, 2], False),
+    ]:
+        monkeypatch.setattr(sys, "argv", ["micro_ablation", *argv])
+        ma.main()
+        assert list(calls[-1]["seeds"]) == seeds
+        assert calls[-1]["match_params"] is match
