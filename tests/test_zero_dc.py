@@ -161,3 +161,36 @@ def test_int8_dc_check_end_to_end() -> None:
     assert report.zero_sum_const_leakage_max < 1e-5
     assert report.zero_sum_hp_shift_error_max < 1e-4
     assert report.zero_sum_hp_shift_error_max < report.no_fix_hp_shift_error_max
+
+
+def test_fold_survives_large_trained_kernels():
+    """Real training grows HP kernels and BN scales; float32 rounding then left |sum(K)| ~1e-5,
+    which tripped the absolute 1e-6 check (seen on the RTX 5090 Phase 0 run). The fold must
+    keep the deployed kernel zero-DC relative to its own scale and still match train mode."""
+    import torch
+
+    from flare.models.ops import RepZeroDCConv, zero_dc_violation
+
+    torch.manual_seed(0)
+    for _ in range(50):
+        m = RepZeroDCConv(64, 5)
+        with torch.no_grad():
+            m.dw_main.weight.mul_(float(torch.rand(1)) * 200)
+            m.dw_sub.weight.mul_(float(torch.rand(1)) * 200)
+            m.bn_main.running_var.uniform_(1e-4, 1.0)
+            m.bn_main.weight.uniform_(0.5, 3.0)
+        m.eval()
+        x = torch.randn(2, 64, 16, 16)
+        with torch.no_grad():
+            y_train = m(x)
+            m.switch_to_deploy()
+            y_deploy = m(x)
+        w = m.reparam_conv.weight
+        assert zero_dc_violation(w) < 1e-6
+        rel = (y_train - y_deploy).abs().max() / y_train.abs().max().clamp_min(1.0)
+        assert rel < 1e-5
+        # constant input -> (relatively) zero interior response
+        c = torch.full((1, 64, 12, 12), 3.0)
+        with torch.no_grad():
+            r = m(c)[:, :, 2:-2, 2:-2].abs().amax(dim=(0, 2, 3))
+        assert bool((r <= 3.0 * w.abs().sum(dim=(-3, -2, -1)) * 1e-5 + 1e-6).all())

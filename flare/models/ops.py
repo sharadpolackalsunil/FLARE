@@ -53,6 +53,39 @@ def compute_grid_pool_params(
     return (kh, kw), (sh, sw), (s_h, s_w)
 
 
+ZERO_DC_REL_TOL = 1e-6
+
+
+def project_zero_dc(weight: Tensor) -> Tensor:
+    """Re-centre depthwise kernels so each channel sums to zero in their own dtype.
+
+    The mean is removed in float64, the kernel is cast back, and the rounding residual of
+    that cast is moved into the centre tap, so the stored (e.g. float32) taps sum to zero
+    up to the rounding of a single tap, however large the trained weights are.
+    """
+    w64 = weight.detach().to(torch.float64)
+    w64 = w64 - w64.mean(dim=(-2, -1), keepdim=True)
+    w = w64.to(weight.dtype)
+    cy, cx = w.shape[-2] // 2, w.shape[-1] // 2
+    residual = w.to(torch.float64).sum(dim=(-2, -1))
+    w64 = w.to(torch.float64)
+    w64[..., cy, cx] -= residual
+    return w64.to(weight.dtype)
+
+
+def zero_dc_violation(weight: Tensor) -> float:
+    """Largest per-channel |sum(K)| relative to max(1, sum|K|), computed in float64.
+
+    A float32 kernel whose taps are large cannot sum to exactly zero, so the invariant is
+    checked against the kernel's own scale: the DC gain must be at most 1e-6 of its L1 gain
+    (and below 1e-6 absolute for kernels with L1 norm <= 1, as before).
+    """
+    w64 = weight.detach().to(torch.float64)
+    sums = w64.sum(dim=(-2, -1)).abs()
+    scale = w64.abs().sum(dim=(-2, -1)).clamp_min(1.0)
+    return float((sums / scale).max().item())
+
+
 def fold_conv_bn_tensors(
     weight: Tensor,
     conv_bias: Tensor | None,
@@ -285,13 +318,13 @@ class RepZeroDCConv(nn.Module):
         if self.zero_dc:
             if b_fused is not None:
                 raise AssertionError("Zero-DC RepZeroDCConv cannot produce a fused bias.")
-            # Subtract any residual float32 summation drift in double precision.
-            w64 = w_fused.to(torch.float64)
-            w64 = w64 - w64.mean(dim=(-2, -1), keepdim=True)
-            w_fused = w64.to(w_fused.dtype)
-            max_sum = float(w_fused.sum(dim=(-2, -1)).abs().max().item())
-            if max_sum >= 1e-6:
-                raise AssertionError(f"Zero-DC kernel sum check failed after fold: max|sum|={max_sum:.3e}")
+            # Re-centre in float64 and push the cast's rounding residual into the centre tap.
+            w_fused = project_zero_dc(w_fused)
+            violation = zero_dc_violation(w_fused)
+            if violation >= ZERO_DC_REL_TOL:
+                raise AssertionError(
+                    f"Zero-DC kernel sum check failed after fold: max|sum|/max(1,|K|_1)={violation:.3e}"
+                )
 
         return w_fused, b_fused
 
@@ -359,9 +392,11 @@ class RepZeroDCConv(nn.Module):
         self.deploy = True
 
         if self.zero_dc:
-            max_sum = float(self.reparam_conv.weight.sum(dim=(-2, -1)).abs().max().item())
-            if max_sum >= 1e-6:
-                raise AssertionError(f"Deployed HP kernel violates zero-DC invariant: max|sum|={max_sum:.3e}")
+            violation = zero_dc_violation(self.reparam_conv.weight)
+            if violation >= ZERO_DC_REL_TOL:
+                raise AssertionError(
+                    f"Deployed HP kernel violates zero-DC invariant: max|sum|/max(1,|K|_1)={violation:.3e}"
+                )
 
 
 class RepSoftmaxLPConv(nn.Module):
