@@ -61,13 +61,13 @@ FLARE/
 │   │   ├── datasets.py             # OpenForensics (COCO JSON) + synthetic SBI multi-face scenes
 │   │   └── train_det.py            # FLARE-Det training / validation CLI
 │   ├── analysis/
-│   │   ├── int8_dc_check.py        # PTQ INT8 DC-leakage & zero-sum integer rounding fix
+│   │   ├── int8_dc_check.py        # PTQ INT8 DC-leakage & zero-sum rounding fix (INT8 targets such as Orin; not the Nano)
 │   │   ├── spectral_probe.py       # Radially averaged 2D FFT power spectrum across P2-P5
 │   │   ├── linear_probe.py         # Frozen-feature generator-ID probe per stage (Suite 1)
 │   │   ├── micro_ablation.py       # Phase 0 5-way operator micro-ablation & PTQ AUC runner
 │   │   └── ablation_protocol.py    # Explicit labels, video splits, param matching, pass/pivot verdict
 │   └── export/
-│       ├── to_onnx.py              # Fold + static opset-17 ONNX export (backbone and FLARE-Det) + whitelist
+│       ├── to_onnx.py              # Fold + static ONNX export (opset 13 for Jetson Nano; backbone and FLARE-Det) + whitelist
 │       └── trt_bench.py            # TensorRT FP16/INT8 & ORT/PyTorch latency + gate share profiler
 └── tests/                          # 127 tests (see below)
 ```
@@ -91,12 +91,15 @@ FLARE/
 ```bash
 python -m pytest tests/ -v
 ```
-**Latest verified result:** **127 passed** on CPU (PyTorch 2.15, ONNX Runtime 1.29), across the stacked branches `fix/ablation-protocol` → `feat/store-datasets` → `feat/linear-probe` → `feat/forensic-stem` → `feat/flare-det` → `feat/det-training` → `docs/flare-det-status`.
-  - Train-vs-deploy equivalence (`< 1e-5`), strict zero-DC (`< 1e-6`), opset-17 ONNX export under the strict whitelist for the backbone, the forensic stem and the full FLARE-Det, INT8 zero-sum rounding, spectral and linear probes, baseline gates and wrappers, Phase 0 protocol (labels, video splits, verdict), store/SBI datasets, assigner, losses, AP / mask IoU / boundary F1, OpenForensics parsing, and a training-loop smoke run.
+**Latest verified result:** **147 passed** on CPU (PyTorch 2.15, ONNX Runtime 1.29) on `docs/flare-det-status` (main + `feat/flare-det` + `feat/det-training`).
+  - Train-vs-deploy equivalence (`< 1e-5`), strict zero-DC (`< 1e-6`), static opset-13 (Jetson Nano / TensorRT 8.2) and opset-17 ONNX export under the strict whitelist for the backbone, the forensic stem and the full FLARE-Det, exact zero-sum FP16 HP kernels, INT8 zero-sum rounding, spectral and linear probes, baseline gates and wrappers, Phase 0 protocol (labels, video splits, verdict), store/SBI datasets, assigner, losses, AP / mask IoU / boundary F1, OpenForensics parsing, and a training-loop smoke run.
   - Not covered by tests: TensorRT engines, GPU training, and any real-dataset number.
 
 ### Run Phase 0 Profiling & Analysis Scripts
 ```bash
+# Deployment target: the original Jetson Nano (JetPack 4.6, TensorRT 8.2) runs FP32/FP16 only, no INT8.
+# Export at opset 13 (default), copy the .onnx to the Nano and build there: trtexec --onnx=model.onnx --fp16
+
 # INT8 PTQ DC-leakage & zero-sum rounding check
 python -m flare.analysis.int8_dc_check --seed 42
 
@@ -123,10 +126,10 @@ python -m flare.analysis.linear_probe --backbone flare --ckpt runs/phase0/flare_
 ### FLARE-Det (after the Phase 0 gate)
 ```bash
 # Synthetic multi-face SBI scenes from the S-MSDT store
-python -m flare.det.train_det --data sbi_scenes --index <index.csv> --store <store> --size 512 --epochs 30 --amp --out runs/det_sbi
+python -m flare.det.train_det --data sbi_scenes --index <index.csv> --store <store> --size 416 --epochs 30 --amp --out runs/det_sbi
 # OpenForensics, every face classified real/fake
 python -m flare.det.train_det --data openforensics --classes real_fake --train-ann Train_poly.json --train-images Train \
-    --val-ann Val_poly.json --val-images Val --size 512 --epochs 30 --amp --out runs/det_of
+    --val-ann Val_poly.json --val-images Val --size 416 --epochs 30 --amp --out runs/det_of
 # Export the folded detector (raw head maps; DFL decode + NMS run in flare.det.postprocess)
-python -m flare.export.to_onnx --det-ckpt runs/det_of/best.pt --height 512 --width 512 --output runs/det_of/flare_det_512.onnx
+python -m flare.export.to_onnx --det-ckpt runs/det_of/best.pt --height 416 --width 416 --output runs/det_of/flare_det_416.onnx
 ```

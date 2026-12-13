@@ -1,4 +1,4 @@
-"""ONNX opset-17 export and deploy-time op whitelist tests for FLAREBackbone."""
+"""ONNX opset-13 (Jetson Nano) and opset-17 export and deploy-time op whitelist tests for FLAREBackbone."""
 
 from __future__ import annotations
 
@@ -100,3 +100,26 @@ def test_no_silent_fallback_guards() -> None:
                 opset_version=17,
                 dynamo=use_dynamo,
             )
+
+
+@pytest.mark.parametrize("input_size", [(320, 320), (416, 416), (512, 512)])
+@pytest.mark.parametrize("gate_placement", ["all", "stage_end", "p2_p3"])
+def test_backbone_onnx_opset13_jetson_nano(input_size: tuple[int, int], gate_placement: str) -> None:
+    """Original Jetson Nano: TensorRT 8.2 parses ONNX up to opset 13 (issue #13).
+
+    The graph must be opset 13, fully static (no run-time Shape arithmetic), and must not
+    contain the opset-14 HardSwish op (PyTorch writes x * HardSigmoid(x) instead).
+    """
+    from flare.export.to_onnx import NANO_OPSET
+
+    torch.manual_seed(13)
+    cfg = FLAREBackboneConfig(widths=(16, 32, 64, 128), depths=(1, 1, 2, 1),
+                              gate_placement=gate_placement)  # type: ignore[arg-type]
+    onnx_model = export_backbone_to_onnx(FLAREBackbone(cfg), input_size=input_size,
+                                         opset_version=NANO_OPSET, strict_whitelist=True, verify_ort=True)
+    assert NANO_OPSET == 13
+    assert onnx_model.opset_import[0].version == 13
+    ops = {n.op_type for n in onnx_model.graph.node}
+    assert "Shape" not in ops
+    assert "HardSwish" not in ops
+    assert "HardSigmoid" in ops

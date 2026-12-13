@@ -505,9 +505,9 @@ def run_five_way_ablation(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 0 5-way operator micro-ablation runner.")
-    parser.add_argument("--seed", type=int, default=42, help="single seed (ignored if --seeds is given)")
+    parser.add_argument("--seed", type=int, default=None, help="run a single seed (ignored if --seeds is given)")
     parser.add_argument("--seeds", type=int, nargs="+", default=None,
-                        help="seeds for the verdict (>= 2 required to pass; 3 recommended)")
+                        help="seeds for the verdict (default: 42 43 44; >= 2 required to pass)")
     parser.add_argument("--size", type=int, default=224)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -528,13 +528,15 @@ def main() -> None:
     parser.add_argument("--real-dirs", nargs="*", default=[], help="extra folder names meaning real")
     parser.add_argument("--fake-dirs", nargs="*", default=[], help="extra folder names meaning fake")
     parser.add_argument("--val-fraction", type=float, default=0.1, help="source videos held out for epoch choice")
-    parser.add_argument("--match-params", action="store_true", help="rescale widths to match parameter counts")
+    parser.add_argument("--match-params", action=argparse.BooleanOptionalAction, default=True,
+                        help="rescale widths so every variant matches the reference parameter count (default: on)")
     parser.add_argument("--margin", type=float, default=0.015, help="AGENT.md pass margin (AUC)")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--eval-ptq", action="store_true", help="Also measure INT8 PTQ AUC with/without fix.")
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--save-dir", type=Path, default=None, help="save each trained variant (train-form weights)")
     args = parser.parse_args()
+    seeds = args.seeds or ([args.seed] if args.seed is not None else [42, 43, 44])
 
     datasets = None
     if args.index:
@@ -545,11 +547,11 @@ def main() -> None:
             eval_store=args.eval_store or args.store, eval_split=args.eval_split,
             train_methods=args.train_methods, eval_methods=args.eval_methods,
             frames_per_video=args.frames_per_video, eval_frames_per_video=args.frames_per_video,
-            size=args.size, sbi=args.sbi, seed=(args.seeds or [args.seed])[0])
+            size=args.size, sbi=args.sbi, seed=seeds[0])
 
     results, verdict = run_phase0(
         datasets=datasets,
-        seeds=args.seeds or [args.seed],
+        seeds=seeds,
         input_size=(args.size, args.size),
         epochs=args.epochs,
         batch_size=args.batch_size,

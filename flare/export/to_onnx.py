@@ -6,14 +6,14 @@ import argparse
 import importlib.util
 import tempfile
 from pathlib import Path
-from typing import Sequence, Iterable
+from typing import Iterable, Sequence
 
 import onnx
 import torch
 import torch.nn as nn
 
 from flare.models.backbone import FLAREBackbone, FLAREBackboneConfig
-from flare.models.ops import HPEnergyContrastGate
+from flare.models.ops import HPEnergyContrastGate, snap_zero_dc_kernels
 
 FORBIDDEN_ONNX_OPS: frozenset[str] = frozenset(
     {
@@ -35,6 +35,7 @@ ALLOWED_ONNX_OPS: frozenset[str] = frozenset(
         "Sigmoid",
         "Relu",
         "HardSwish",
+        "HardSigmoid",
         "Resize",
         "Abs",
         "Mul",
@@ -56,6 +57,60 @@ def _iter_graph_nodes(graph: onnx.GraphProto) -> Iterable[onnx.NodeProto]:
             elif attr.type == onnx.AttributeProto.GRAPHS:
                 for subgraph in attr.graphs:
                     yield from _iter_graph_nodes(subgraph)
+
+
+# Original Jetson Nano: JetPack 4.6.x ships TensorRT 8.2, whose ONNX parser stops at opset 13.
+# At opset 13 PyTorch writes Hardswish as x * HardSigmoid(x) (ONNX HardSwish needs opset 14).
+NANO_OPSET = 13
+
+
+def fold_static_shapes(onnx_model: onnx.ModelProto) -> int:
+    """Replace every ``Shape`` node whose input shape is fully static with a constant.
+
+    The TorchScript exporter computes ``Resize`` output sizes at run time via
+    ``Shape -> Slice -> Concat`` even for a static input. TensorRT 8.2 on the Jetson Nano
+    builds most reliably from a graph without run-time shape arithmetic, so the export
+    pins these values. Returns the number of nodes folded; raises if a shape is dynamic.
+    """
+    from onnx import helper, numpy_helper, shape_inference
+
+    import numpy as np
+
+    folded = 0
+    while True:
+        inferred = shape_inference.infer_shapes(onnx_model, data_prop=True)
+        dims: dict[str, list[int]] = {}
+        for vi in list(inferred.graph.value_info) + list(inferred.graph.input) + list(inferred.graph.output):
+            dims[vi.name] = [x.dim_value if x.HasField("dim_value") else -1
+                             for x in vi.type.tensor_type.shape.dim]
+
+        progress = 0
+        pending: list[str] = []
+        new_nodes = []
+        for node in onnx_model.graph.node:
+            if node.op_type != "Shape":
+                new_nodes.append(node)
+                continue
+            shape = dims.get(node.input[0])
+            if shape is None or any(v < 0 for v in shape):
+                pending.append(f"{node.name!r} {shape}")
+                new_nodes.append(node)
+                continue
+            start = next((a.i for a in node.attribute if a.name == "start"), 0)
+            end = next((a.i for a in node.attribute if a.name == "end"), len(shape))
+            value = np.asarray(shape[start:end], dtype=np.int64)
+            new_nodes.append(helper.make_node("Constant", [], list(node.output), name=f"{node.name}_folded",
+                                              value=numpy_helper.from_array(value)))
+            progress += 1
+        del onnx_model.graph.node[:]
+        onnx_model.graph.node.extend(new_nodes)
+        folded += progress
+        if not pending:
+            break
+        if progress == 0:
+            # Each pass pins the shapes that feed the next Resize; no progress means a truly dynamic dim.
+            raise AssertionError(f"Shape nodes with dynamic input shapes remain; export is not static: {pending[:3]}")
+    return folded
 
 
 def verify_all_deployed(model: nn.Module) -> None:
@@ -101,10 +156,11 @@ def export_backbone_to_onnx(
     input_size: tuple[int, int] = (224, 224),
     in_channels: int = 3,
     batch_size: int = 1,
-    opset_version: int = 17,
+    opset_version: int = NANO_OPSET,
     strict_whitelist: bool = True,
     verify_ort: bool = True,
     output_names: Sequence[str] = ("p2", "p3", "p4", "p5"),
+    fp16_zero_dc: bool = False,
 ) -> onnx.ModelProto:
     """Fold model for static resolution, export to ONNX, and verify op whitelist & numerics."""
     h, w = input_size
@@ -115,13 +171,18 @@ def export_backbone_to_onnx(
     if hasattr(model, "switch_to_deploy"):
         model.switch_to_deploy(input_size=input_size)
     verify_all_deployed(model)
+    if fp16_zero_dc:
+        # The Jetson Nano runs FP16 only. Store HP kernels as exact FP16 values with zero sum so
+        # TensorRT's weight cast cannot re-introduce a DC gain (issue #12).
+        snap_zero_dc_kernels(model, torch.float16)
 
     first_param = next(model.parameters(), None)
     device = first_param.device if first_param is not None else torch.device("cpu")
     dtype = first_param.dtype if first_param is not None else torch.float32
     dummy = torch.randn(batch_size, in_channels, h, w, device=device, dtype=dtype)
 
-    use_dynamo = importlib.util.find_spec("onnxscript") is not None
+    # The torch.export-based exporter targets opset >= 18; Nano opsets need the TorchScript one.
+    use_dynamo = opset_version >= 18 and importlib.util.find_spec("onnxscript") is not None
 
     def _export_to_file(file_path: Path) -> bytes:
         export_kwargs: dict[str, object] = {
@@ -144,11 +205,15 @@ def export_backbone_to_onnx(
             raw_bytes = _export_to_file(Path(tmpdir) / "backbone.onnx")
 
     onnx_model = onnx.load_from_string(raw_bytes)
+    if fold_static_shapes(onnx_model):
+        raw_bytes = onnx_model.SerializeToString()
+        if output_path is not None:
+            Path(output_path).write_bytes(raw_bytes)
     actual_opset = onnx_model.opset_import[0].version
     if actual_opset != opset_version:
         raise AssertionError(f"Expected ONNX opset {opset_version}, got {actual_opset}.")
 
-    extra_ops = ("Shape", "Identity") if not use_dynamo else ()
+    extra_ops = ("Identity",) if not use_dynamo else ()
     check_onnx_ops(onnx_model, strict_whitelist=strict_whitelist, extra_allowed_ops=extra_ops)
 
     if verify_ort:
@@ -175,10 +240,11 @@ def export_det_to_onnx(
     det: nn.Module,
     output_path: str | Path | None = None,
     *,
-    input_size: tuple[int, int] = (512, 512),
-    opset_version: int = 17,
+    input_size: tuple[int, int] = (416, 416),
+    opset_version: int = NANO_OPSET,
     strict_whitelist: bool = True,
     verify_ort: bool = True,
+    fp16_zero_dc: bool = False,
 ) -> onnx.ModelProto:
     """Fold FLARE-Det and export its raw head maps (no DFL softmax/NMS in the graph)."""
     from flare.models.flare_det import ExportWrapper
@@ -192,7 +258,7 @@ def export_det_to_onnx(
         names.append("seg_s4")
     return export_backbone_to_onnx(ExportWrapper(det), output_path, input_size=input_size,
                                    opset_version=opset_version, strict_whitelist=strict_whitelist,
-                                   verify_ort=verify_ort, output_names=names)
+                                   verify_ort=verify_ort, output_names=names, fp16_zero_dc=fp16_zero_dc)
 
 
 def main() -> None:
@@ -203,8 +269,12 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=224)
     parser.add_argument("--width", type=int, default=224)
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--opset", type=int, default=17)
+    parser.add_argument("--opset", type=int, default=NANO_OPSET,
+                        help="ONNX opset (default 13: TensorRT 8.2 on the original Jetson Nano)")
     parser.add_argument("--no-verify-ort", action="store_true")
+    parser.add_argument("--no-fp16-zero-dc", action="store_true",
+                        help="skip snapping HP kernels to exact zero-sum FP16 values (on by default for "
+                             "FP16 TensorRT targets such as the Jetson Nano)")
     args = parser.parse_args()
 
     if args.det_ckpt is not None:
@@ -226,6 +296,7 @@ def main() -> None:
         batch_size=args.batch_size,
         opset_version=args.opset,
         verify_ort=not args.no_verify_ort,
+        fp16_zero_dc=not args.no_fp16_zero_dc,
     )
     ops = sorted({n.op_type for n in _iter_graph_nodes(onnx_model.graph)})
     print(f"Exported {args.output} (opset {args.opset}) successfully. Ops: {ops}")

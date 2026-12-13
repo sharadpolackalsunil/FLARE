@@ -24,7 +24,7 @@ from torch import Tensor
 from torch.utils.data import Dataset
 
 from flare.datasets.augment import ForensicAugment
-from flare.datasets.sbi import sbi_frame
+from flare.datasets.sbi import hull_mask, sbi_frame
 from flare.datasets.store import IMAGENET_MEAN, IMAGENET_STD, StoreFrameDataset
 
 CLASS_SETS = {"fake": ("fake",), "real_fake": ("real", "fake")}
@@ -142,6 +142,7 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
                  augment: ForensicAugment | None = None, seed: int = 0, methods: Sequence[str] | None = None) -> None:
         self.faces = StoreFrameDataset(index_csv, store_root, split, labels=[0], methods=methods,
                                        frames_per_video=4, size=256, train=train, augment=None, seed=seed)
+        self.faces._check_landmarks()  # every pasted face needs lmk106.npy; fail now, not mid-epoch
         self.size = size
         self.max_faces = max_faces
         self.face_scale = face_scale
@@ -181,6 +182,7 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
         fakes = [rng.random() < self.p_fake for _ in range(n)]
         if self.classes == ("fake",) and not any(fakes):
             fakes[rng.randrange(n)] = True
+        fakes.sort(reverse=True)  # place fakes first: if the scene fills up, a real face is dropped
         for is_fake in fakes:
             side = int(S * rng.uniform(*self.face_scale))
             for _ in range(20):                                     # non-overlapping placement
@@ -192,10 +194,12 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
             placed.append((x, y, side))
             face, lmk = self._face(rng)
             m_face = np.zeros(face.shape[:2], np.float32)
+            hull = hull_mask(lmk, *face.shape[:2])
             if is_fake:
                 face, m_face = sbi_frame(face, lmk, rng=rng)
             face_r = cv2.resize(face, (side, side), interpolation=cv2.INTER_AREA).astype(np.float32)
             m_r = cv2.resize(m_face, (side, side), interpolation=cv2.INTER_LINEAR)
+            hull_r = cv2.resize(hull, (side, side), interpolation=cv2.INTER_NEAREST)
             alpha = np.ones((side, side), np.float32)
             feather = max(2, side // 16)
             alpha = cv2.GaussianBlur(cv2.copyMakeBorder(alpha[feather:-feather, feather:-feather], feather, feather,
@@ -204,14 +208,12 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
             region = scene[y:y + side, x:x + side]
             scene[y:y + side, x:x + side] = face_r * alpha[..., None] + region * (1 - alpha[..., None])
             mask[y:y + side, x:x + side] = np.maximum(mask[y:y + side, x:x + side], m_r * alpha)
-            if is_fake:
-                ys, xs = np.nonzero(m_r >= 0.1)
-                if len(xs):
-                    boxes.append([x + xs.min(), y + ys.min(), x + xs.max() + 1, y + ys.max() + 1])
-                    labels.append(self.classes.index("fake"))
-            elif "real" in self.classes:
-                boxes.append([x, y, x + side, y + side])
-                labels.append(self.classes.index("real"))
+            kind = "fake" if is_fake else "real"
+            ys, xs = np.nonzero(hull_r >= 0.5)
+            if kind in self.classes and len(xs):
+                # Same box rule for both classes: the face's landmark hull.
+                boxes.append([x + xs.min(), y + ys.min(), x + xs.max() + 1, y + ys.max() + 1])
+                labels.append(self.classes.index(kind))
         img = np.clip(scene, 0, 255).astype(np.uint8)
         boxes_a = np.asarray(boxes, np.float32).reshape(-1, 4)
         masks = [mask]
