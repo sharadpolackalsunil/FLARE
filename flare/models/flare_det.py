@@ -79,12 +79,12 @@ class FLAREDet(nn.Module):
             raise ValueError("trace_shortcut needs op_mode='flare' (the RepDW op has no HP path)")
         self.backbone = FLAREBackbone(cfg.backbone, deploy=deploy)
         c = self.backbone.out_channels
-        self.neck = PANLiteNeck(c, width=cfg.neck_width, trace_channels=c[0], boundary_width=cfg.boundary_width,
-                                act=cfg.act, deploy=deploy)
         self.seg_names = tuple(n for n, on in (("mask", cfg.mask_head), ("boundary", cfg.boundary_head)) if on)
+        self.neck = PANLiteNeck(c, width=cfg.neck_width, trace_channels=c[0], boundary_width=cfg.boundary_width,
+                                act=cfg.act, deploy=deploy, boundary=bool(self.seg_names))
         self.head = FLAREDetHead(self.neck.out_channels, n_types=cfg.n_types, reg_max=cfg.reg_max,
                                  width=cfg.head_width, act=cfg.act, deploy=deploy,
-                                 seg_channels=max(1, len(self.seg_names)))
+                                 seg_channels=len(self.seg_names))
         self.deploy = deploy
 
     # ------------------------------------------------------------------

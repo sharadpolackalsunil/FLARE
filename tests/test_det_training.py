@@ -194,3 +194,48 @@ def test_sbi_scene_dataset_and_training_smoke(tmp_path):
                       "--epochs", "1", "--batch-size", "2", "--scenes-per-epoch", "4", "--val-scenes", "2",
                       "--num-workers", "0", "--out", str(tmp_path / "run")])
     assert len(res["history"]) == 1 and "mAP50" in res["history"][0]
+
+
+def test_sbi_scene_real_and_fake_boxes_use_same_rule(tmp_path):
+    """real_fake mode: box size must not reveal the label (both classes use the landmark hull)."""
+    from tests.test_datasets import ROWS, make_store
+
+    idx, store = make_store(tmp_path, ROWS, size=96)
+    ds = SBISceneDataset(idx, store, "train", size=256, max_faces=4, length=40, seed=1,
+                         classes=("real", "fake"), p_fake=0.5)
+    ratios = {0: [], 1: []}
+    for i in range(len(ds)):
+        _, t = ds[i]
+        for b, lab in zip(t["boxes"].tolist(), t["labels"].tolist()):
+            w, h = b[2] - b[0], b[3] - b[1]
+            assert w > 0 and h > 0
+            ratios[lab].append(w / h)
+    assert ratios[0] and ratios[1]
+    # hull boxes of the same face crops: aspect ratios come from the same distribution
+    import numpy as np
+    assert abs(np.median(ratios[0]) - np.median(ratios[1])) < 0.15
+
+
+def test_sbi_scene_fake_only_keeps_a_fake(tmp_path):
+    from tests.test_datasets import ROWS, make_store
+
+    idx, store = make_store(tmp_path, ROWS, size=96)
+    ds = SBISceneDataset(idx, store, "train", size=128, max_faces=4, face_scale=(0.4, 0.45), length=30, seed=2)
+    for i in range(len(ds)):
+        assert len(ds[i][1]["boxes"]) >= 1  # crowded scenes drop real faces, never the fake
+
+
+def test_seg_heads_off_has_no_stride4_branch_and_all_params_train():
+    """mask_head and boundary_head off: no unused parameters (DDP-safe), loss still backprops."""
+    from flare.det.losses import DetLoss
+
+    det = _det(mask_head=False, boundary_head=False)
+    names = [n for n, _ in det.named_parameters()]
+    assert not any(k in n for n in names for k in ("trace_proj", "n3_proj", "neck.boundary", "head.boundary"))
+    out = det(torch.randn(2, 3, 64, 64))
+    assert out["seg"] is None
+    tg = [{"boxes": torch.tensor([[8.0, 8.0, 40.0, 48.0]]), "labels": torch.tensor([0])} for _ in range(2)]
+    loss, _ = DetLoss(reg_max=det.config.reg_max)(out, tg, (64, 64))
+    loss.backward()
+    unused = [n for n, p in det.named_parameters() if p.requires_grad and p.grad is None]
+    assert not unused, unused[:5]

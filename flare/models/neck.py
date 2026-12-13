@@ -46,7 +46,8 @@ class PANLiteNeck(nn.Module):
     """(P2/trace, P3, P4, P5) -> (B4, N3, N4, N5) with B4 the stride-4 boundary feature."""
 
     def __init__(self, in_channels: tuple[int, int, int, int], width: int = 64, trace_channels: int | None = None,
-                 boundary_width: int = 32, act: Act = "hardswish", deploy: bool = False) -> None:
+                 boundary_width: int = 32, act: Act = "hardswish", deploy: bool = False,
+                 boundary: bool = True) -> None:
         super().__init__()
         c2, c3, c4, c5 = in_channels
         self.deploy = deploy
@@ -60,20 +61,22 @@ class PANLiteNeck(nn.Module):
         self.bu4 = DWPWBlock(width, width, act=act, deploy=deploy)
         self.down4 = DWPWBlock(width, width, stride=2, act=act, deploy=deploy)
         self.bu5 = DWPWBlock(width, width, act=act, deploy=deploy)
-        ct = trace_channels if trace_channels is not None else c2
-        self.trace_proj = ConvBNAct(ct, boundary_width, kernel_size=1, padding=0, act=act, deploy=deploy)
-        self.n3_proj = ConvBNAct(width, boundary_width, kernel_size=1, padding=0, act=act, deploy=deploy)
-        self.boundary = DWPWBlock(boundary_width, boundary_width, act=act, deploy=deploy)
-        self.out_channels = (boundary_width, width, width, width)
+        self.has_boundary = boundary
+        if boundary:
+            ct = trace_channels if trace_channels is not None else c2
+            self.trace_proj = ConvBNAct(ct, boundary_width, kernel_size=1, padding=0, act=act, deploy=deploy)
+            self.n3_proj = ConvBNAct(width, boundary_width, kernel_size=1, padding=0, act=act, deploy=deploy)
+            self.boundary = DWPWBlock(boundary_width, boundary_width, act=act, deploy=deploy)
+        self.out_channels = (boundary_width if boundary else 0, width, width, width)
 
-    def forward(self, trace: Tensor, p3: Tensor, p4: Tensor, p5: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def forward(self, trace: Tensor, p3: Tensor, p4: Tensor, p5: Tensor) -> tuple[Tensor | None, Tensor, Tensor, Tensor]:
         l5 = self.lat5(p5)
         t4 = self.td4(self.lat4(p4) + _up2(l5))
         t3 = self.td3(self.lat3(p3) + _up2(t4))
         n3 = t3
         n4 = self.bu4(t4 + self.down3(n3))
         n5 = self.bu5(l5 + self.down4(n4))
-        b4 = self.boundary(self.trace_proj(trace) + _up2(self.n3_proj(n3)))
+        b4 = self.boundary(self.trace_proj(trace) + _up2(self.n3_proj(n3))) if self.has_boundary else None
         return b4, n3, n4, n5
 
     def switch_to_deploy(self) -> None:

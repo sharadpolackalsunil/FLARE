@@ -56,18 +56,22 @@ class FLAREDetHead(nn.Module):
     def __init__(self, in_channels: tuple[int, int, int, int], n_types: int = 0, reg_max: int = 16, width: int = 64,
                  act: Act = "hardswish", deploy: bool = False, seg_channels: int = 2) -> None:
         super().__init__()
-        if seg_channels < 1:
-            raise ValueError("seg_channels must be >= 1")
+        if seg_channels < 0:
+            raise ValueError("seg_channels must be >= 0")
         cb, c3, c4, c5 = in_channels
         self.reg_max = reg_max
         self.n_types = n_types
         self.deploy = deploy
         self.levels = nn.ModuleList([DecoupledLevelHead(c, n_types, reg_max, width, act, deploy) for c in (c3, c4, c5)])
-        self.boundary = nn.Sequential(ConvBNAct(cb, cb, kernel_size=3, act=act, deploy=deploy),
-                                      nn.Conv2d(cb, seg_channels, 1))
+        # seg_channels == 0 (mask and boundary heads both off): no stride-4 branch at all, so no
+        # unused parameters (which break DDP) and no wasted stride-4 compute.
+        self.boundary = (nn.Sequential(ConvBNAct(cb, cb, kernel_size=3, act=act, deploy=deploy),
+                                       nn.Conv2d(cb, seg_channels, 1)) if seg_channels > 0 else None)
 
-    def forward(self, b4: Tensor, feats: tuple[Tensor, Tensor, Tensor]):
+    def forward(self, b4: Tensor | None, feats: tuple[Tensor, Tensor, Tensor]):
         level_outs = [head(f) for head, f in zip(self.levels, feats)]
+        if self.boundary is None or b4 is None:
+            return level_outs, None
         return level_outs, self.boundary(b4)
 
     def switch_to_deploy(self) -> None:

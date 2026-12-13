@@ -2,11 +2,11 @@
 
     # Synthetic SBI multi-face scenes from the S-MSDT store (no extra labels needed)
     python -m flare.det.train_det --data sbi_scenes --index data/splits/index.csv --store data/store \
-        --size 512 --epochs 30 --seed 42 --out runs/flare_det_sbi
+        --size 416 --epochs 30 --seed 42 --out runs/flare_det_sbi
 
     # OpenForensics (COCO-format annotations), every face classified real/fake
     python -m flare.det.train_det --data openforensics --train-ann Train_poly.json --train-images Train \
-        --val-ann Val_poly.json --val-images Val --classes real_fake --size 512 --epochs 30 --seed 42
+        --val-ann Val_poly.json --val-images Val --classes real_fake --size 416 --epochs 30 --seed 42
 
 The checkpoint with the best validation mAP@50:95 is kept; validation never uses the
 test split. Use flare.export.to_onnx.export_det_to_onnx on the saved model for edge runs.
@@ -77,7 +77,7 @@ def main(argv=None) -> dict:
     p.add_argument("--train-ann"), p.add_argument("--train-images")
     p.add_argument("--val-ann"), p.add_argument("--val-images")
     p.add_argument("--classes", choices=list(CLASS_SETS), default="fake")
-    p.add_argument("--size", type=int, default=512)
+    p.add_argument("--size", type=int, default=416, help="input size (416 = Jetson Nano budget)")
     p.add_argument("--widths", type=int, nargs=4, default=[32, 64, 128, 256])
     p.add_argument("--depths", type=int, nargs=4, default=[2, 2, 4, 2])
     p.add_argument("--stem", choices=["plain", "rgb_srm", "forensic"], default="forensic")
