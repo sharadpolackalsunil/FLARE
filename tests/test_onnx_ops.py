@@ -44,7 +44,7 @@ def test_backbone_onnx_ops_opset17(
         verify_ort=True,
     )
 
-    extra_allowed = ("Shape", "Identity") if importlib.util.find_spec("onnxscript") is None else ()
+    extra_allowed = ()  # Shape is folded and Identity stripped at export, whichever exporter ran
     ops = check_onnx_ops(onnx_model, strict_whitelist=True, extra_allowed_ops=extra_allowed)
     assert set(ops).isdisjoint(FORBIDDEN_ONNX_OPS)
     assert set(ops).issubset(ALLOWED_ONNX_OPS | set(extra_allowed))
@@ -74,7 +74,7 @@ def test_backbone_onnx_gate_placements(gate_placement: str) -> None:
         strict_whitelist=True,
         verify_ort=True,
     )
-    extra_allowed = ("Shape", "Identity") if importlib.util.find_spec("onnxscript") is None else ()
+    extra_allowed = ()  # Shape is folded and Identity stripped at export, whichever exporter ran
     ops = check_onnx_ops(onnx_model, strict_whitelist=True, extra_allowed_ops=extra_allowed)
     assert set(ops).issubset(ALLOWED_ONNX_OPS | set(extra_allowed))
 
