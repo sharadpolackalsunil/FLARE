@@ -262,7 +262,9 @@ def export_det_to_onnx(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fold and export FLAREBackbone to static ONNX.")
+    parser = argparse.ArgumentParser(description="Fold and export FLAREBackbone (or FLARE-Det) to static ONNX.")
+    parser.add_argument("--det-ckpt", type=Path, default=None,
+                        help="export a FLARE-Det checkpoint from flare.det.train_det instead of a fresh backbone")
     parser.add_argument("--output", type=Path, required=True, help="Destination .onnx file path.")
     parser.add_argument("--height", type=int, default=224)
     parser.add_argument("--width", type=int, default=224)
@@ -274,6 +276,17 @@ def main() -> None:
                         help="skip snapping HP kernels to exact zero-sum FP16 values (on by default for "
                              "FP16 TensorRT targets such as the Jetson Nano)")
     args = parser.parse_args()
+
+    if args.det_ckpt is not None:
+        from flare.models.flare_det import load_det_checkpoint
+
+        onnx_model = export_det_to_onnx(load_det_checkpoint(str(args.det_ckpt)), args.output,
+                                        input_size=(args.height, args.width), opset_version=args.opset,
+                                        verify_ort=not args.no_verify_ort)
+        ops = sorted({n.op_type for n in _iter_graph_nodes(onnx_model.graph)})
+        print(f"Exported FLARE-Det {args.output} (opset {args.opset}). Outputs: "
+              f"{[o.name for o in onnx_model.graph.output]}. Ops: {ops}")
+        return
 
     model = FLAREBackbone(FLAREBackboneConfig())
     onnx_model = export_backbone_to_onnx(

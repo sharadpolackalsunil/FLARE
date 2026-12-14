@@ -37,13 +37,23 @@ flare/
 │   ├── neck.py             # Depthwise PAN-lite + P2 HP trace shortcut
 │   ├── head.py             # Anchor-free decoupled head (obj, box, cls, boundary map)
 │   └── flare_det.py        # Full FLARE-Det assembly
+├── datasets/               # NOT data/ (.gitignore excludes every data/ directory)
+│   ├── store.py            # Frames from the S-MSDT face store (index CSV + frames.npy)
+│   ├── sbi.py              # Frame-level self-blended images with blend masks
+│   └── augment.py          # JPEG / resize / blur / noise / flip
+├── det/
+│   ├── boxes.py, assigner.py, losses.py, postprocess.py, metrics.py
+│   ├── datasets.py         # OpenForensics (COCO JSON) + synthetic SBI multi-face scenes
+│   └── train_det.py        # FLARE-Det training / validation CLI
 ├── baselines/
 │   ├── gates.py            # Drop-in SE, ECA, CBAM, ConAM, MeanContrastGate
 │   └── wrappers.py         # Unified wrappers for YOLOv8n, MobileViTv2, EdgeNeXt, MkfaNet
 ├── analysis/
 │   ├── spectral_probe.py   # Radially averaged 2D FFT power spectrum per stage
 │   ├── linear_probe.py     # Frozen-feature generator-ID linear probe
-│   └── int8_dc_check.py    # PTQ INT8 DC-leakage measurement & zero-sum rounding fix
+│   ├── int8_dc_check.py    # PTQ INT8 DC-leakage measurement & zero-sum rounding fix
+│   ├── micro_ablation.py   # Phase 0 5-way kill-test runner
+│   └── ablation_protocol.py # Explicit labels, video splits, param matching, pass/pivot verdict
 ├── export/
 │   ├── to_onnx.py          # Fold + static-shape ONNX export + op whitelist check
 │   └── trt_bench.py        # TensorRT FP16/INT8 latency & per-layer profiler
@@ -130,82 +140,6 @@ Do **not** build `neck.py` or `head.py` until all Phase 0 tests pass.
 6. **Repository Hygiene (Never Commit Bloat or Secrets):**
    * **NEVER commit:** API keys, `.env` files, credentials, datasets, images/videos, TensorRT `.engine` files, `.onnx` exports, or model checkpoints (`.pt`, `.pth`, `.ckpt`, `.safetensors`).
    * Verify `.gitignore` covers `*.pt`, `*.pth`, `*.onnx`, `*.engine`, `data/`, `runs/`, `wandb/`, and `.env` before staging files.
-
----
-
-## 6. Research & Experimentation Roadmap (Phases 0–3)
-
-### Phase 0: The 1-Week Kill-Test (Days 1–7)
-
-Before building the full grounding detector, run four fast micro-experiments to verify whether the core hypotheses hold up in practice. Every subsequent week depends on passing these gates.
-
-| Day | Deliverable | Exact Experiment | Pass / Pivot Criterion |
-|---|---|---|---|
-| **1–2** | `FLAREv2` block + fold test | Implement zero-DC HP (`RepDW` with bias-free BN), complementary softmax-LP, and the **HP-energy contrast gate** (`avg_pool(|HP(x)|, s)`). Run unit test comparing train-mode vs. folded deploy-mode outputs. | $\max \|y_{\text{train}} - y_{\text{deploy}}\| < 10^{-5}$ in FP32, and $\sum K_{\text{HP}} = 0$ per channel after BN folding. |
-| **3** | TensorRT edge latency profile | Export a 4-stage `FLAREv2` backbone ($224\times224$ and $512\times512$, static shapes so pooling is a fixed kernel) to ONNX and TensorRT (FP16 + INT8). Profile per-layer wall-clock time against plain `RepDW` and `MobileViTv2`. | Gate ops (pool + upsample + mul) must add $< 20\%$ wall-clock latency. **Pivot:** if memory-bound overhead is too high, move the gate from *every block* to *once per stage*. |
-| **4–6** | 5-way operator micro-ablation | Train a lightweight 4-stage classifier (matched params & latency) on FF++ (c23) or SBI synthetic crops; evaluate **zero-shot on Celeb-DF v2**. Compare: (1) Plain `RepDW`, (2) `RepDW + ConAM`, (3) `FLARE` (mean-contrast gate), (4) `FLARE` (HP-energy gate), (5) `FLARE` (HP-energy + softmax-LP). | Variant (4) or (5) must beat (2) and (3) by $\ge 1.5\text{--}2.0\%$ cross-dataset AUC at comparable latency. If not, the gate is not carrying its weight. |
-| **7** | Spectral probe + INT8 DC-leakage test | Plot radially averaged power spectra of P2–P5 features for `FLAREv2` vs. `YOLOv8n`/`MobileViTv2`. Quantize folded `FLAREv2` to INT8 PTQ and measure AUC drop with vs. without zero-sum integer rounding correction ($\hat{K}_{\text{center}} \leftarrow \hat{K}_{\text{center}} - \sum \hat{K}$). | High-frequency power must decay visibly slower in `FLAREv2` by P4/P5. If INT8 DC leakage causes $< 0.3\%$ AUC drop, drop the quantization-fix claim rather than forcing it. |
-
----
-
-### Phase 1: Literature Closure & Benchmark Lock (Week 2)
-
-Once Phase 0 passes, close the remaining literature gaps and freeze the evaluation harness so every number is comparable across runs.
-
-1. **Exhaustive 2024–2026 Prior-Art Sweep:** Search specifically for (a) zero-DC or Bayar-style constrained *depthwise* convolutions repeated across backbone stages, (b) local-vs-global contrast/energy gating modules published after ConAM (2021), and (c) INT8 quantization of frequency-aware deepfake detectors. Log every close paper in a comparison table (Mechanism, Softmax-free?, Foldable?, Grounding?, Edge INT8?) for Section 2 of the paper.
-2. **Freeze Data Pipelines:**
-   * **Grounding benchmark (primary):** OpenForensics (multi-face boxes, masks, and boundaries in the wild). Use DGM4 only as a secondary cross-domain check if time permits.
-   * **Cross-generator generalization:** Train on FF++ (c23) and/or SBI synthetic data (pasted into multi-face scenes with heavy JPEG, resize, blur, and Gaussian noise augmentations). Evaluate zero-shot on **Celeb-DF v2, DFDC, WildDeepfake, and DF40** (diffusion-era fakes).
-3. **Lock Baseline Implementations:** Standardize training schedules, augmentations, and input resolutions across all baselines:
-   * **Edge detection/vision backbones:** `YOLOv8n`, `YOLO11n`, `MobileViTv2`, `EdgeNeXt-XXS`, `RepViT`, `EfficientViT-B0`.
-   * **Forensic & gating baselines (non-negotiable):** `MkfaNet` (primary frequency-aware deepfake baseline), `ConAM` (primary contrast-gate baseline), plus `SE`, `ECA`, and `CBAM` dropped into the exact same `RepDW` backbone.
-
----
-
-### Phase 2: Full `FLARE-Det` & Core Experiments (Weeks 3–6)
-
-Build the full single-pass detector and run the four experimental suites for the TMLR submission.
-
-* **Week 3 — Architecture Assembly (`FLARE-Det`):**
-  * **Forensic stem:** Parallel RGB $3\times3$ conv + fixed SRM high-pass filters + learned zero-DC kernels, concatenated before the first stride-2 downsampling.
-  * **Backbone:** 4 stages (strides 4, 8, 16, 32) using the winning `FLAREv2` configuration from Phase 0.
-  * **P2 Trace Shortcut:** Route *only* the HP trace-path features from stride-4 (P2) directly to the neck/head so blending seams bypass deep downsampling.
-  * **Neck & Decoupled Anchor-Free Head:** Depthwise PAN-lite neck feeding per-cell branches for forgery objectness (Varifocal/Focal), box regression (CIoU + DFL), forgery type, and a stride-4 blending-boundary map (BCE + Dice). Include downsampled ground-truth mask supervision on the contrast gates strictly as an optional auxiliary loss.
-* **Week 4 — Suite 1 (Diagnostic & Trace-Preservation Probe):**
-  * Extract P2–P5 feature maps from `FLARE-Det`, `YOLOv8n`, `MobileViTv2`, and `EdgeNeXt-XXS` on unseen generators (DF40 + Celeb-DF v2).
-  * Compute (a) radially averaged 2D FFT power spectra per stage, and (b) a frozen-feature linear probe predicting generator identity per stage (**Figure 1 / Figure 2**).
-* **Week 5 — Suite 2 & Suite 3 (Grounding & Cross-Generator Generalization):**
-  * **OpenForensics Grounding:** Report mAP@50, mAP@50:95, mask IoU, and boundary F1 alongside parameter count and FLOPs.
-  * **Zero-Shot Cross-Generator:** Report frame/face-level AUC and EER across Celeb-DF v2, DFDC, WildDeepfake, and DF40 (3 random seeds on main models, mean $\pm$ std).
-* **Week 6 — Suite 4 (Systems, Quantization & Edge Profiling):**
-  * Measure real TensorRT latency (ms/frame, batch size 1 and 8), peak VRAM, and per-op breakdown on target edge hardware across FP32, FP16, and INT8 (PTQ and QAT).
-  * Quantify the memory-bandwidth bottleneck of the gate's pooling/upsampling/elementwise ops so the systems analysis is grounded in measured hardware behavior rather than FLOPs alone.
-
----
-
-### Phase 3: Ablations & TMLR Manuscript (Weeks 7–9)
-
-#### Required Ablation Matrix (Week 7)
-
-Run controlled single-variable ablations on OpenForensics + Celeb-DF v2 (zero-shot):
-
-| Ablation Group | Variants to Compare | What It Proves |
-|---|---|---|
-| **Frequency Split** | Unconstrained DW vs. Zero-DC HP only vs. Zero-DC HP + Softmax-LP | Strict frequency separation prevents trace collapse through depth. |
-| **Gate Mechanism** | None vs. SE vs. ECA vs. CBAM vs. ConAM vs. Mean-Contrast vs. **HP-Energy Contrast** | High-frequency energy deviation beats semantic/mean-pooled gates out-of-distribution. |
-| **Gate Placement** | Every block vs. last block per stage vs. P2–P3 only | Pareto frontier of cross-dataset AUC vs. real TensorRT latency. |
-| **Detector Components** | Stem (RGB vs. +SRM vs. +Zero-DC), P2 trace shortcut (on/off), boundary head (on/off), auxiliary gate supervision (on/off) | Isolates gains from the operator vs. gains from detector engineering. |
-| **Deployment & Quantization** | Unfolded vs. folded FP32 vs. FP16 vs. INT8 (naive) vs. INT8 (zero-sum corrected) | Verifies lossless folding and quantifies INT8 DC-leakage mitigation. |
-
-#### TMLR Paper Blueprint (Weeks 8–9)
-
-1. **Introduction:** Frame around the *diagnostic failure* (edge backbones erase high-frequency forensic signals by Stage 3/4, and attention/LayerNorm ops stall INT8 edge deployment), then introduce FLARE as the minimal softmax-free operator built to solve it.
-2. **Related Work:** Explicitly credit Bayar & Stamm (2018), RepVGG/RepLKNet, HiLo/MkfaNet, ConAM, and OpenForensics upfront.
-3. **Diagnostic Analysis:** Present the spectral decay and linear-probe evidence on existing lightweight backbones *before* introducing FLARE.
-4. **Method (`FLARE` & `FLARE-Det`):** Clean math for the complementary split, HP-energy contrast gate, bias-free BN folding, and (if validated in Phase 0) zero-sum INT8 correction, including $O(N)$ complexity analysis and the memory-bound latency caveat.
-5. **Experiments & Edge Profiling:** Cross-generator generalization, OpenForensics grounding, real FP16/INT8 latency tables, and the full ablation suite.
-6. **Limitations & Negative Results:** Document where FLARE struggles (e.g., extreme social-media recompression destroying high-frequency traces before the stem, or resolutions where gating overhead outweighs gains).
-7. **Reproducibility Artifact:** Release clean PyTorch training code, OpenForensics/SBI data scripts, and the ONNX $\rightarrow$ TensorRT export/profiling benchmark.
 
 ---
 

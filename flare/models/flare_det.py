@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
+import torch
 import torch.nn as nn
 from torch import Tensor
 
@@ -159,6 +160,23 @@ class ExportWrapper(nn.Module):
 
     def forward(self, x: Tensor) -> tuple[Tensor, ...]:
         return self.det.forward_export(x)
+
+
+def config_from_dict(d: dict) -> FLAREDetConfig:
+    """Rebuild FLAREDetConfig from asdict() output (e.g. a train_det checkpoint)."""
+    bb = dict(d["backbone"])
+    for k in ("widths", "depths", "input_size"):
+        if bb.get(k) is not None:
+            bb[k] = tuple(bb[k])
+    return FLAREDetConfig(**{**d, "backbone": FLAREBackboneConfig(**bb)})
+
+
+def load_det_checkpoint(path: str, map_location: str = "cpu") -> FLAREDet:
+    """FLARE-Det from a flare.det.train_det checkpoint (train-form weights, eval mode)."""
+    ck = torch.load(path, map_location=map_location)
+    det = FLAREDet(config_from_dict(ck["config"]))
+    det.load_state_dict(ck["model"])
+    return det.eval()
 
 
 def count_params(model: nn.Module) -> int:
