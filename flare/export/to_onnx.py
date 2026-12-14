@@ -113,6 +113,32 @@ def fold_static_shapes(onnx_model: onnx.ModelProto) -> int:
     return folded
 
 
+def strip_identity_nodes(onnx_model: onnx.ModelProto) -> int:
+    """Remove no-op ``Identity`` nodes (the TorchScript exporter emits them for aliased weights).
+
+    Consumers are rewired to the Identity's input. An Identity that feeds a graph output is
+    kept so output names stay stable. Returns the number of nodes removed.
+    """
+    graph_outputs = {o.name for o in onnx_model.graph.output}
+    alias: dict[str, str] = {}
+    kept = []
+    for node in onnx_model.graph.node:
+        if node.op_type == "Identity" and node.output[0] not in graph_outputs:
+            src = node.input[0]
+            alias[node.output[0]] = alias.get(src, src)
+        else:
+            kept.append(node)
+    if not alias:
+        return 0
+    for node in kept:
+        for i, name in enumerate(node.input):
+            if name in alias:
+                node.input[i] = alias[name]
+    del onnx_model.graph.node[:]
+    onnx_model.graph.node.extend(kept)
+    return len(alias)
+
+
 def verify_all_deployed(model: nn.Module) -> None:
     """Ensure every foldable submodule is folded and no unfolded BatchNorm2d remains."""
     for name, module in model.named_modules():
@@ -205,7 +231,7 @@ def export_backbone_to_onnx(
             raw_bytes = _export_to_file(Path(tmpdir) / "backbone.onnx")
 
     onnx_model = onnx.load_from_string(raw_bytes)
-    if fold_static_shapes(onnx_model):
+    if fold_static_shapes(onnx_model) + strip_identity_nodes(onnx_model):
         raw_bytes = onnx_model.SerializeToString()
         if output_path is not None:
             Path(output_path).write_bytes(raw_bytes)
@@ -213,8 +239,8 @@ def export_backbone_to_onnx(
     if actual_opset != opset_version:
         raise AssertionError(f"Expected ONNX opset {opset_version}, got {actual_opset}.")
 
-    extra_ops = ("Identity",) if not use_dynamo else ()
-    check_onnx_ops(onnx_model, strict_whitelist=strict_whitelist, extra_allowed_ops=extra_ops)
+    # Identity nodes from an output alias are the only exporter-dependent extra.
+    check_onnx_ops(onnx_model, strict_whitelist=strict_whitelist, extra_allowed_ops=("Identity",))
 
     if verify_ort:
         import numpy as np
