@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
+import torch
 import torch.nn as nn
 from torch import Tensor
 
@@ -63,6 +64,7 @@ class FLAREDetConfig:
     reg_max: int = 16
     trace_shortcut: bool = True          # ablation: P2 HP trace (True) vs full P2 features (False)
     boundary_head: bool = True           # ablation: boundary map on/off
+    mask_head: bool = True               # forged-pixel mask channel (for mask IoU)
     return_gate_attention: bool = False  # for the optional auxiliary gate-mask loss
     act: Literal["hardswish", "relu"] = "hardswish"
 
@@ -78,10 +80,12 @@ class FLAREDet(nn.Module):
             raise ValueError("trace_shortcut needs op_mode='flare' (the RepDW op has no HP path)")
         self.backbone = FLAREBackbone(cfg.backbone, deploy=deploy)
         c = self.backbone.out_channels
+        self.seg_names = tuple(n for n, on in (("mask", cfg.mask_head), ("boundary", cfg.boundary_head)) if on)
         self.neck = PANLiteNeck(c, width=cfg.neck_width, trace_channels=c[0], boundary_width=cfg.boundary_width,
-                                act=cfg.act, deploy=deploy)
+                                act=cfg.act, deploy=deploy, boundary=bool(self.seg_names))
         self.head = FLAREDetHead(self.neck.out_channels, n_types=cfg.n_types, reg_max=cfg.reg_max,
-                                 width=cfg.head_width, act=cfg.act, deploy=deploy)
+                                 width=cfg.head_width, act=cfg.act, deploy=deploy,
+                                 seg_channels=len(self.seg_names))
         self.deploy = deploy
 
     # ------------------------------------------------------------------
@@ -113,24 +117,26 @@ class FLAREDet(nn.Module):
                              "letterbox/pad the frame, e.g. to 416x416.")
 
     def forward(self, x: Tensor):
-        """Training/eval form: dict with per-level (box, obj, cls), boundary logits, gate maps."""
+        """Training/eval form: dict with per-level (box, obj, cls), stride-4 seg logits
+        (channels named by ``seg_names``), and gate maps when requested."""
         self._check_input(x)
         (p2, p3, p4, p5), trace, gates = self.backbone_forward(x)
         b4, n3, n4, n5 = self.neck(trace, p3, p4, p5)
         levels, boundary = self.head(b4, (n3, n4, n5))
-        out = {"levels": levels, "boundary": boundary if self.config.boundary_head else None, "strides": self.STRIDES}
+        out = {"levels": levels, "seg": boundary if self.seg_names else None, "seg_names": self.seg_names,
+               "strides": self.STRIDES}
         if self.config.return_gate_attention:
             out["gates"] = gates
         return out
 
     def forward_export(self, x: Tensor) -> tuple[Tensor, ...]:
-        """Flat tuple for ONNX: (box3, obj3, [cls3], box4, obj4, [cls4], box5, obj5, [cls5], boundary)."""
+        """Flat tuple for ONNX: (box3, obj3, [cls3], box4, obj4, [cls4], box5, obj5, [cls5], [seg])."""
         out = self.forward(x)
         flat: list[Tensor] = []
         for box, obj, cls in out["levels"]:
             flat += [box, obj] + ([cls] if cls is not None else [])
-        if out["boundary"] is not None:
-            flat.append(out["boundary"])
+        if out["seg"] is not None:
+            flat.append(out["seg"])
         return tuple(flat)
 
     def switch_to_deploy(self, input_size: tuple[int, int] | None = None) -> None:
@@ -154,6 +160,23 @@ class ExportWrapper(nn.Module):
 
     def forward(self, x: Tensor) -> tuple[Tensor, ...]:
         return self.det.forward_export(x)
+
+
+def config_from_dict(d: dict) -> FLAREDetConfig:
+    """Rebuild FLAREDetConfig from asdict() output (e.g. a train_det checkpoint)."""
+    bb = dict(d["backbone"])
+    for k in ("widths", "depths", "input_size"):
+        if bb.get(k) is not None:
+            bb[k] = tuple(bb[k])
+    return FLAREDetConfig(**{**d, "backbone": FLAREBackboneConfig(**bb)})
+
+
+def load_det_checkpoint(path: str, map_location: str = "cpu") -> FLAREDet:
+    """FLARE-Det from a flare.det.train_det checkpoint (train-form weights, eval mode)."""
+    ck = torch.load(path, map_location=map_location)
+    det = FLAREDet(config_from_dict(ck["config"]))
+    det.load_state_dict(ck["model"])
+    return det.eval()
 
 
 def count_params(model: nn.Module) -> int:
