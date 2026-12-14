@@ -27,6 +27,11 @@ data = [
     "opencv-python-headless>=4.8",
 ]
 
+# Official SBI EfficientNet-B4 teacher (flare.teacher.sbi_teacher): evaluation upper bound and distillation.
+teacher = [
+    "efficientnet_pytorch>=0.7",
+]
+
 [tool.setuptools.packages.find]
 include = ["flare*"]
 
