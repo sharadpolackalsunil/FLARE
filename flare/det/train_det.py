@@ -76,10 +76,13 @@ def evaluate(model: FLAREDet, loader: DataLoader, device: torch.device, reg_max:
 
 def build_data(a, classes):
     if a.data == "sbi_scenes":
-        tr = SBISceneDataset(a.index, a.store, "train", size=a.size, classes=classes, length=a.scenes_per_epoch,
-                             train=True, seed=a.seed, methods=a.methods)
-        va = SBISceneDataset(a.index, a.store, "val", size=a.size, classes=classes, length=a.val_scenes,
-                             train=False, seed=a.seed + 1, methods=a.methods)
+        scene_kw = dict(size=a.size, classes=classes, methods=a.methods, max_faces=a.max_faces,
+                        face_scale=tuple(a.face_scale), sbi_recipe=a.sbi_recipe)
+        tr = SBISceneDataset(a.index, a.store, "train", length=a.scenes_per_epoch, train=True, seed=a.seed,
+                             p_pair=a.p_pair, **scene_kw)
+        # validation scenes use the same recipe and faces but no pairing, so scores stay comparable
+        va = SBISceneDataset(a.index, a.store, "val", length=a.val_scenes, train=False, seed=a.seed + 1,
+                             **scene_kw)
     else:
         tr = OpenForensicsDataset(a.train_ann, a.train_images, size=a.size, classes=classes, train=True, seed=a.seed)
         va = OpenForensicsDataset(a.val_ann, a.val_images, size=a.size, classes=classes, train=False)
@@ -92,6 +95,13 @@ def main(argv=None) -> dict:
     p.add_argument("--index"), p.add_argument("--store"), p.add_argument("--methods", nargs="*", default=None)
     p.add_argument("--scenes-per-epoch", type=int, default=2000)
     p.add_argument("--val-scenes", type=int, default=300)
+    p.add_argument("--sbi-recipe", choices=["simple", "full"], default="full",
+                   help="fake generator: full = paper recipe (source-or-target colour/frequency, deformed mask)")
+    p.add_argument("--face-scale", type=float, nargs=2, default=[0.25, 0.6],
+                   help="pasted face size as a fraction of --size (first baseline used 0.15 0.4)")
+    p.add_argument("--max-faces", type=int, default=3)
+    p.add_argument("--p-pair", type=float, default=0.3,
+                   help="probability that a scene shows one face both real and self-blended")
     p.add_argument("--train-ann"), p.add_argument("--train-images")
     p.add_argument("--val-ann"), p.add_argument("--val-images")
     p.add_argument("--classes", choices=list(CLASS_SETS), default="fake")
