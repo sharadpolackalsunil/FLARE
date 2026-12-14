@@ -6,7 +6,7 @@ import argparse
 import importlib.util
 import tempfile
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import onnx
 import torch
@@ -159,6 +159,7 @@ def export_backbone_to_onnx(
     opset_version: int = NANO_OPSET,
     strict_whitelist: bool = True,
     verify_ort: bool = True,
+    output_names: Sequence[str] = ("p2", "p3", "p4", "p5"),
     fp16_zero_dc: bool = False,
 ) -> onnx.ModelProto:
     """Fold model for static resolution, export to ONNX, and verify op whitelist & numerics."""
@@ -188,7 +189,7 @@ def export_backbone_to_onnx(
             "opset_version": opset_version,
             "dynamo": use_dynamo,
             "input_names": ["images"],
-            "output_names": ["p2", "p3", "p4", "p5"],
+            "output_names": list(output_names),
         }
         if use_dynamo:
             export_kwargs["external_data"] = False
@@ -233,6 +234,31 @@ def export_backbone_to_onnx(
                 raise AssertionError(f"ORT numerical mismatch on output {idx}: max_diff={max_diff:.3e}")
 
     return onnx_model
+
+
+def export_det_to_onnx(
+    det: nn.Module,
+    output_path: str | Path | None = None,
+    *,
+    input_size: tuple[int, int] = (416, 416),
+    opset_version: int = NANO_OPSET,
+    strict_whitelist: bool = True,
+    verify_ort: bool = True,
+    fp16_zero_dc: bool = False,
+) -> onnx.ModelProto:
+    """Fold FLARE-Det and export its raw head maps (no DFL softmax/NMS in the graph)."""
+    from flare.models.flare_det import ExportWrapper
+
+    det.eval()
+    det.switch_to_deploy(input_size=input_size)  # type: ignore[operator]
+    names = []
+    for s in det.STRIDES:  # type: ignore[attr-defined]
+        names += [f"box_s{s}", f"obj_s{s}"] + ([f"cls_s{s}"] if det.config.n_types > 0 else [])  # type: ignore[attr-defined]
+    if det.config.boundary_head:  # type: ignore[attr-defined]
+        names.append("boundary_s4")
+    return export_backbone_to_onnx(ExportWrapper(det), output_path, input_size=input_size,
+                                   opset_version=opset_version, strict_whitelist=strict_whitelist,
+                                   verify_ort=verify_ort, output_names=names, fp16_zero_dc=fp16_zero_dc)
 
 
 def main() -> None:
