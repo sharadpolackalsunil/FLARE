@@ -167,3 +167,17 @@ def test_run_phase0_with_persistent_workers():
                             variants=build_five_way_variants(widths=(16, 32, 64, 128), depths=(1, 1, 1, 1),
                                                              input_size=(64, 64))[:1])
     assert len(results) == 1 and 0.0 <= results[0].fp32_auc <= 1.0
+
+
+def test_eer_with_tied_scores_does_not_depend_on_order():
+    """Tied scores must be thresholded together (constant scores = chance, EER 0.5)."""
+    from flare.analysis.micro_ablation import compute_eer
+
+    y = np.array([0, 0, 0, 1, 1, 1])
+    assert compute_eer(np.full(6, 0.3), y) == 0.5
+    assert compute_eer(np.full(6, 0.3), y[::-1].copy()) == 0.5
+    assert compute_eer(np.array([0.1, 0.2, 0.3, 0.6, 0.7, 0.8]), y) == 0.0
+    assert compute_eer(np.array([0.8, 0.7, 0.6, 0.1, 0.2, 0.3]), y) == 1.0
+    # partial tie: one real and one fake share 0.5
+    s = np.array([0.1, 0.2, 0.5, 0.5, 0.7, 0.8])
+    assert compute_eer(s, y) == compute_eer(s[::-1].copy(), y[::-1].copy())

@@ -103,9 +103,13 @@ def compute_eer(scores: np.ndarray, labels: np.ndarray) -> float:
         raise ValueError("Both positive (1) and negative (0) samples are required to compute EER.")
 
     order = np.argsort(-scores, kind="mergesort")
+    sorted_scores = scores[order]
     sorted_labels = labels[order]
-    tp = np.cumsum(sorted_labels == 1)
-    fp = np.cumsum(sorted_labels == 0)
+    # Thresholds only between distinct scores: tied samples are accepted or rejected together,
+    # so the result cannot depend on the order of tied items. Index -1 = threshold above all.
+    last_of_group = np.r_[np.diff(sorted_scores) != 0, True]
+    tp = np.r_[0, np.cumsum(sorted_labels == 1)[last_of_group]]
+    fp = np.r_[0, np.cumsum(sorted_labels == 0)[last_of_group]]
     fnr = 1.0 - tp / float(n_pos)
     fpr = fp / float(n_neg)
     idx = int(np.argmin(np.abs(fpr - fnr)))
