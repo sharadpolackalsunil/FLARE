@@ -60,9 +60,22 @@ class SBITeacher(nn.Module):
         return self.net(x)
 
 
-def load_sbi_teacher(path: str | Path, map_location: str | torch.device = "cpu") -> SBITeacher:
-    """Official SBI checkpoint (``{"model": state_dict}``) -> eval-mode teacher. Strict load."""
-    ck = torch.load(str(path), map_location=map_location, weights_only=False)
+def load_sbi_teacher(path: str | Path, map_location: str | torch.device = "cpu",
+                     trust_pickle: bool = False) -> SBITeacher:
+    """Official SBI checkpoint (``{"model": state_dict}``) -> eval-mode teacher. Strict load.
+
+    The checkpoint is opened with ``weights_only=True`` (tensors and plain containers only, no
+    code execution). Only if that fails, and only with ``trust_pickle=True``, is a full pickle
+    load allowed: use that just for a file from a source you trust.
+    """
+    try:
+        ck = torch.load(str(path), map_location=map_location, weights_only=True)
+    except Exception as e:  # noqa: BLE001 - any unpickling refusal
+        if not trust_pickle:
+            raise RuntimeError(
+                f"{path} could not be opened in safe (weights-only) mode: {e}. If, and only if, the file comes "
+                "from a source you trust, pass --trust-pickle (it can run code while loading).") from e
+        ck = torch.load(str(path), map_location=map_location, weights_only=False)
     sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
     sd = {k[len("module."):] if k.startswith("module.") else k: v for k, v in sd.items()}
     model = SBITeacher()
@@ -166,11 +179,13 @@ def main(argv: Sequence[str] | None = None) -> list[dict]:
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--amp", action="store_true")
+    p.add_argument("--trust-pickle", action="store_true",
+                   help="allow a full (code-executing) pickle load if safe mode fails; trusted files only")
     p.add_argument("--output-json", type=Path, default=None)
     a = p.parse_args(argv)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_sbi_teacher(a.weights)
+    model = load_sbi_teacher(a.weights, trust_pickle=a.trust_pickle)
     print(f"SBI teacher: EfficientNet-B4 {sum(q.numel() for q in model.parameters()) / 1e6:.1f}M params | "
           f"{a.weights} | device {device}", flush=True)
     results = []

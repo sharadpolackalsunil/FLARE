@@ -75,3 +75,15 @@ def test_dataset_and_cli_sweep(fake_ckpt, tmp_path):
     assert [r["crop_scale"] for r in res] == [1.0, 0.8]
     assert all(r["n_videos"] == 6 and 0.0 <= r["video_auc"] <= 1.0 for r in res)
     assert len(json.loads(out.read_text())) == 2
+
+
+class _Custom:  # a class that only a full pickle load can rebuild
+    pass
+
+
+def test_unsafe_pickle_needs_explicit_trust(tmp_path):
+    sd = SBITeacher().state_dict()
+    torch.save({"model": sd, "extra": _Custom()}, tmp_path / "pickled.tar")
+    with pytest.raises(RuntimeError, match="safe .weights-only. mode"):
+        load_sbi_teacher(tmp_path / "pickled.tar")
+    load_sbi_teacher(tmp_path / "pickled.tar", trust_pickle=True)
