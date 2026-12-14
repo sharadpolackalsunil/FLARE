@@ -2,14 +2,16 @@
 
     # Synthetic SBI multi-face scenes from the S-MSDT store (no extra labels needed)
     python -m flare.det.train_det --data sbi_scenes --index data/splits/index.csv --store data/store \
-        --size 416 --epochs 30 --seed 42 --out runs/flare_det_sbi
+        --size 416 --epochs 30 --seed 42 --out runs/flare_det_sbi \
+        --eval-index data/splits/celebdf_test.csv --eval-store data/store_celebdf   # zero-shot AUC after training
 
     # OpenForensics (COCO-format annotations), every face classified real/fake
     python -m flare.det.train_det --data openforensics --train-ann Train_poly.json --train-images Train \
         --val-ann Val_poly.json --val-images Val --classes real_fake --size 416 --epochs 30 --seed 42
 
 The checkpoint with the best validation mAP@50:95 is kept; validation never uses the
-test split. Use flare.export.to_onnx.export_det_to_onnx on the saved model for edge runs.
+test split. With --eval-index/--eval-store, best.pt is then scored zero-shot on that face
+store (video AUC, see flare.det.eval_det) and saved to zero_shot.json. Use flare.export.to_onnx.export_det_to_onnx on the saved model for edge runs.
 """
 
 from __future__ import annotations
@@ -94,6 +96,10 @@ def main(argv=None) -> dict:
     p.add_argument("--warmup-epochs", type=float, default=1.0)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--amp", action="store_true")
+    p.add_argument("--eval-index", type=str, default=None,
+                   help="after training, zero-shot AUC of best.pt on this face store index (e.g. celebdf_test.csv)")
+    p.add_argument("--eval-store", type=str, default=None)
+    p.add_argument("--eval-face-frac", type=float, nargs="+", default=[0.3])
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", type=Path, default=Path("runs/flare_det"))
     p.add_argument("--max-steps", type=int, default=None, help="debug: stop after this many steps")
@@ -163,7 +169,15 @@ def main(argv=None) -> dict:
         if a.max_steps and step >= a.max_steps:
             break
     (a.out / "history.json").write_text(json.dumps(history, indent=2))
-    return {"best_mAP50_95": best, "history": history}
+    result = {"best_mAP50_95": best, "history": history}
+    if a.eval_index and a.eval_store and (a.out / "best.pt").exists():
+        from flare.det.eval_det import main as eval_main
+        result["zero_shot"] = eval_main([
+            "--ckpt", str(a.out / "best.pt"), "--index", a.eval_index, "--store", a.eval_store,
+            "--size", str(a.size), "--face-frac", *map(str, a.eval_face_frac),
+            "--num-workers", str(a.num_workers), "--output-json", str(a.out / "zero_shot.json"),
+        ])
+    return result
 
 
 if __name__ == "__main__":
