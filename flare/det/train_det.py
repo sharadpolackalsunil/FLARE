@@ -36,6 +36,22 @@ from flare.models.flare_det import FLAREDet, FLAREDetConfig, count_params
 from flare.utils import seed_everything
 
 
+_METRIC_LABELS = (("mAP50", "mAP50"), ("mAP50_95", "mAP50-95"), ("mask_iou", "mask IoU"),
+                  ("boundary_f1", "boundary F1"))
+
+
+def format_epoch(rec: dict, epochs: int, *, lr: float, is_best: bool) -> str:
+    """Three aligned lines per epoch: header, training losses, validation metrics."""
+    head = f"Epoch {rec['epoch'] + 1:>3}/{epochs}  {rec['time_s']:>6.1f}s  lr {lr:.2e}"
+    if is_best:
+        head += "   <- best (saved best.pt)"
+    losses = " | ".join(f"{k[5:]} {v:.4f}" for k, v in rec.items() if k.startswith("loss_"))
+    mets = [f"{label} {rec[k]:.4f}" for k, label in _METRIC_LABELS if k in rec and np.isfinite(rec[k])]
+    mets += [f"{k} {v:.4f}" for k, v in rec.items() if k.startswith("AP50_class") and len(
+        [c for c in rec if c.startswith("AP50_class")]) > 1]
+    return f"{head}\n  train  {losses}\n  val    {' | '.join(mets)}"
+
+
 @torch.no_grad()
 def evaluate(model: FLAREDet, loader: DataLoader, device: torch.device, reg_max: int, image_hw: tuple[int, int],
              conf_thr: float = 0.01) -> dict[str, float]:
@@ -96,6 +112,7 @@ def main(argv=None) -> dict:
     p.add_argument("--warmup-epochs", type=float, default=1.0)
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--amp", action="store_true")
+    p.add_argument("--json-log", action="store_true", help="print one raw JSON line per epoch instead of the table")
     p.add_argument("--eval-index", type=str, default=None,
                    help="after training, zero-shot AUC of best.pt on this face store index (e.g. celebdf_test.csv)")
     p.add_argument("--eval-store", type=str, default=None)
@@ -131,8 +148,9 @@ def main(argv=None) -> dict:
     scaler = torch.amp.GradScaler("cuda", enabled=a.amp and device.type == "cuda")
 
     a.out.mkdir(parents=True, exist_ok=True)
-    print(f"FLARE-Det {count_params(model):,} params | train {len(tr)} | val {len(va)} | classes {classes}")
-    best, history, step = -1.0, [], 0
+    print(f"FLARE-Det {count_params(model):,} params | train {len(tr)} | val {len(va)} | classes {classes} | "
+          f"{a.epochs} epochs | size {a.size} | device {device}", flush=True)
+    best, history, step, best_rec = -1.0, [], 0, None
     for epoch in range(a.epochs):
         model.train()
         t0, running, n_steps = time.time(), {}, 0
@@ -159,16 +177,26 @@ def main(argv=None) -> dict:
                **{f"loss_{k}": v / max(1, n_steps) for k, v in running.items()},
                **metrics}
         history.append(rec)
-        print(json.dumps(rec))
         score = metrics.get("mAP50_95", float("nan"))
-        if np.isfinite(score) and score > best:
+        is_best = bool(np.isfinite(score) and score > best)
+        if a.json_log:
+            print(json.dumps(rec), flush=True)
+        else:
+            print(format_epoch(rec, a.epochs, lr=sched.get_last_lr()[0], is_best=is_best), flush=True)
+        if is_best:
             best = score
+            best_rec = rec
             torch.save({"model": model.state_dict(), "config": asdict(cfg), "epoch": epoch, "metrics": metrics,
                         "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}},
                        a.out / "best.pt")
         if a.max_steps and step >= a.max_steps:
             break
     (a.out / "history.json").write_text(json.dumps(history, indent=2))
+    if best_rec is not None and not a.json_log:
+        mets = " | ".join(f"{label} {best_rec[k]:.4f}" for k, label in _METRIC_LABELS
+                          if k in best_rec and np.isfinite(best_rec[k]))
+        print(f"\nBest epoch {best_rec['epoch'] + 1}/{a.epochs}: {mets}\n"
+              f"Saved {a.out / 'best.pt'} and {a.out / 'history.json'}", flush=True)
     result = {"best_mAP50_95": best, "history": history}
     if a.eval_index and a.eval_store and (a.out / "best.pt").exists():
         from flare.det.eval_det import main as eval_main

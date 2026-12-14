@@ -92,3 +92,16 @@ def test_train_det_runs_zero_shot_eval_after_training(tmp_path):
     assert (out / "best.pt").exists()
     assert len(res["zero_shot"]) == 1 and 0.0 <= res["zero_shot"][0]["video_auc"] <= 1.0
     assert (out / "zero_shot.json").exists()
+
+
+def test_epoch_output_is_a_readable_table():
+    from flare.det.train_det import format_epoch
+
+    rec = {"epoch": 4, "time_s": 45.4, "loss_obj": 0.8958, "loss_box": 0.0792, "loss_dfl": 0.6425,
+           "loss_mask": 0.4023, "loss_boundary": 0.6661, "mAP50": 0.6324, "mAP50_95": 0.5098,
+           "AP50_class0": 0.6324, "mask_iou": 0.5513, "boundary_f1": 0.3871, "n_mask_images": 300}
+    lines = format_epoch(rec, 30, lr=1.93e-3, is_best=True).splitlines()
+    assert lines[0].startswith("Epoch   5/30") and "best" in lines[0]
+    assert lines[1].split()[:3] == ["train", "obj", "0.8958"] and "boundary 0.6661" in lines[1]
+    assert "mAP50-95 0.5098" in lines[2] and "boundary F1 0.3871" in lines[2]
+    assert "{" not in "".join(lines)  # no raw JSON
