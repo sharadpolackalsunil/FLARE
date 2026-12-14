@@ -134,12 +134,22 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
     ground truth comes from the SBI blend weights M: box and mask = region with M >= 0.1,
     boundary = 4M(1-M).
     At least one face per scene is fake when ``classes == ("fake",)``.
+
+    ``sbi_recipe`` picks the fake generator (``"full"`` = the paper's recipe, see
+    :func:`flare.datasets.sbi.sample_params_full`). With probability ``p_pair`` a scene with
+    two or more faces shows one face twice, once real and once self-blended, so the only
+    difference between them is the blend (the paper trains on real/SBI pairs).
     """
 
     def __init__(self, index_csv: str, store_root: str, split: str, *, size: int = 512, max_faces: int = 4,
                  face_scale: tuple[float, float] = (0.15, 0.4), p_fake: float = 0.5,
                  classes: Sequence[str] = ("fake",), length: int = 2000, train: bool = True,
-                 augment: ForensicAugment | None = None, seed: int = 0, methods: Sequence[str] | None = None) -> None:
+                 augment: ForensicAugment | None = None, seed: int = 0, methods: Sequence[str] | None = None,
+                 sbi_recipe: str = "simple", p_pair: float = 0.0) -> None:
+        if sbi_recipe not in ("simple", "full"):
+            raise ValueError(f"unknown SBI recipe {sbi_recipe!r}")
+        if not (0.0 < face_scale[0] <= face_scale[1] < 1.0):
+            raise ValueError(f"face_scale must satisfy 0 < lo <= hi < 1, got {face_scale}")
         self.faces = StoreFrameDataset(index_csv, store_root, split, labels=[0], methods=methods,
                                        frames_per_video=4, size=256, train=train, augment=None, seed=seed)
         self.faces._check_landmarks()  # every pasted face needs lmk106.npy; fail now, not mid-epoch
@@ -152,6 +162,8 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
         self.train = train
         self.augment = augment if augment is not None else (ForensicAugment(p_flip=0.0) if train else None)
         self.seed = seed
+        self.sbi_recipe = sbi_recipe
+        self.p_pair = p_pair
 
     def __len__(self) -> int:
         return self.length
@@ -183,7 +195,11 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
         if self.classes == ("fake",) and not any(fakes):
             fakes[rng.randrange(n)] = True
         fakes.sort(reverse=True)  # place fakes first: if the scene fills up, a real face is dropped
-        for is_fake in fakes:
+        sources = [None] * n  # per slot: None = draw a new face, else (image, landmarks) to reuse
+        if n >= 2 and rng.random() < self.p_pair:
+            fakes[0], fakes[1] = True, False  # same face, once self-blended and once real
+            sources[0] = sources[1] = self._face(rng)
+        for slot, is_fake in enumerate(fakes):
             side = int(S * rng.uniform(*self.face_scale))
             for _ in range(20):                                     # non-overlapping placement
                 x, y = rng.randrange(0, S - side), rng.randrange(0, S - side)
@@ -192,11 +208,11 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
             else:
                 continue
             placed.append((x, y, side))
-            face, lmk = self._face(rng)
+            face, lmk = sources[slot] if sources[slot] is not None else self._face(rng)
             m_face = np.zeros(face.shape[:2], np.float32)
             hull = hull_mask(lmk, *face.shape[:2])
             if is_fake:
-                face, m_face = sbi_frame(face, lmk, rng=rng)
+                face, m_face = sbi_frame(face, lmk, rng=rng, recipe=self.sbi_recipe)
             face_r = cv2.resize(face, (side, side), interpolation=cv2.INTER_AREA).astype(np.float32)
             m_r = cv2.resize(m_face, (side, side), interpolation=cv2.INTER_LINEAR)
             hull_r = cv2.resize(hull, (side, side), interpolation=cv2.INTER_NEAREST)
