@@ -25,7 +25,7 @@ from torch.utils.data import Dataset
 
 from flare.datasets.augment import ForensicAugment
 from flare.datasets.sbi import hull_mask, sbi_frame
-from flare.datasets.store import IMAGENET_MEAN, IMAGENET_STD, StoreFrameDataset
+from flare.datasets.store import IMAGENET_MEAN, IMAGENET_STD, StoreFrameDataset, draw_item_rng
 
 CLASS_SETS = {"fake": ("fake",), "real_fake": ("real", "fake")}
 
@@ -113,7 +113,7 @@ class OpenForensicsDataset(Dataset):  # type: ignore[type-arg]
         boxes_a = np.asarray(boxes, np.float32).reshape(-1, 4)
         masks = [mask_f]
         if self.train:
-            rng = random.Random((torch.initial_seed() * 1_000_003 + self.seed * 7919 + i) % (2**63))
+            rng = draw_item_rng(self.seed, i)
             if rng.random() < 0.5:
                 img, boxes_a, masks = _hflip(img, boxes_a, masks, self.size)
             if self.augment is not None:
@@ -169,8 +169,9 @@ class SBISceneDataset(Dataset):  # type: ignore[type-arg]
         return self.length
 
     def _rng(self, i: int) -> random.Random:
-        base = torch.initial_seed() if self.train else 0
-        return random.Random((base * 1_000_003 + self.seed * 7919 + i) % (2**63))
+        if self.train:
+            return draw_item_rng(self.seed, i)
+        return random.Random((self.seed * 7919 + i) % (2**63))  # fixed validation scenes
 
     def _face(self, rng: random.Random):
         vi = rng.randrange(len(self.faces.videos))

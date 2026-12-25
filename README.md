@@ -87,6 +87,15 @@ FLARE/
 
 ## Quickstart & Verified Tests
 
+### Install (RTX 5090)
+The RTX 50-series needs PyTorch >= 2.7 built for CUDA 12.8 or newer. On Windows a plain `pip install torch`
+installs the CPU-only build, so install PyTorch from its CUDA index **first**:
+```bash
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install -e ".[dev,data,teacher]"      # add ,trt for the TensorRT benchmark (needs TensorRT 10.x)
+python -m flare.gpu_check                 # must end with "ALL CHECKS PASSED" before you start a long run
+```
+
 ### Run Unit Tests
 ```bash
 python -m pytest tests/ -v
@@ -114,7 +123,7 @@ python -m flare.export.trt_bench --backend trt --precision fp16 --size 224 --gat
 python -m flare.analysis.micro_ablation --index <smsdt>/data/splits/index.csv --store <smsdt>/data/store \
     --train-methods <FF++ method names in index.csv> --eval-index <celebdf index.csv> --eval-store <celebdf store> \
     --eval-methods <Celeb-DF method names> --size 224 --epochs 20 --seeds 42 43 44 --match-params \
-    --eval-ptq --save-dir runs/phase0 --output-json runs/phase0/results.json
+    --num-workers 8 --eval-ptq --save-dir runs/phase0 --output-json runs/phase0/results.json
 # (or image folders with real/ and fake/ sub-folders: --train-dir <dir> --eval-dir <dir>)
 # pure-SBI training instead of FF++ fakes: add --sbi 0.5
 

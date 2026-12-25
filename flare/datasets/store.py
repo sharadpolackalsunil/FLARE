@@ -55,6 +55,17 @@ def read_index(index_csv: str, split: str, methods: Sequence[str] | None = None,
     return rows
 
 
+def draw_item_rng(seed: int, i: int) -> random.Random:
+    """Fresh RNG for one training item: different on every access, reproducible for a fixed seed.
+
+    It draws from torch's global generator instead of reading ``torch.initial_seed()``: that value
+    never changes in the main process (num_workers=0) or in persistent workers, so every epoch
+    would repeat the same frames, SBI fakes and augmentations.
+    """
+    draw = int(torch.randint(0, 2**62, (1,)).item())
+    return random.Random((draw * 1_000_003 + seed * 7919 + i) % (2**63))
+
+
 def to_tensor(img_u8: np.ndarray, size: int) -> Tensor:
     if img_u8.shape[0] != size or img_u8.shape[1] != size:
         img_u8 = cv2.resize(img_u8, (size, size), interpolation=cv2.INTER_AREA)
@@ -125,9 +136,11 @@ class StoreFrameDataset(Dataset):  # type: ignore[type-arg]
         real = [v for v in self.videos if v.label == 0]
         if not real:
             raise ValueError("SBI needs real videos in the training split")
-        v = real[0]
-        if not os.path.exists(os.path.join(self.root, v.video_id, "lmk106.npy")):
-            raise FileNotFoundError(f"SBI needs lmk106.npy landmarks; none for {v.video_id}")
+        missing = [v.video_id for v in real
+                   if not os.path.exists(os.path.join(self.root, v.video_id, "lmk106.npy"))]
+        if missing:
+            raise FileNotFoundError(f"SBI needs lmk106.npy landmarks; missing for {len(missing)}/{len(real)} "
+                                    f"real videos, e.g. {missing[:3]}")
 
     # -- helpers -------------------------------------------------------------------
     @property
@@ -147,9 +160,8 @@ class StoreFrameDataset(Dataset):  # type: ignore[type-arg]
         return [self.class_to_idx[self.videos[vi].method] for vi, _ in self.items]
 
     def _item_rng(self, i: int) -> random.Random:
-        """Per-item RNG. torch.initial_seed() differs per DataLoader worker and per epoch,
-        so workers do not repeat each other's augmentation/SBI draws."""
-        return random.Random((torch.initial_seed() * 1_000_003 + self.seed * 7919 + i) % (2**63))
+        """Per-access RNG, so augmentation/SBI draws differ between workers and between epochs."""
+        return draw_item_rng(self.seed, i)
 
     def _frame_index(self, v: VideoEntry, slot: int, rng: random.Random) -> int:
         lo = (slot * v.n_frames) // self.k

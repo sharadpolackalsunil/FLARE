@@ -227,6 +227,11 @@ def benchmark_trt(
         raise RuntimeError(
             "TensorRT backend requested (--backend trt), but the 'tensorrt' Python package is not installed."
         ) from exc
+    if precision != "fp32" and not hasattr(trt.BuilderFlag, "FP16"):
+        raise RuntimeError(
+            f"TensorRT {trt.__version__} removed the FP16/INT8 builder flags this benchmark uses (gone since 11.0). "
+            "Install 10.x (RTX 50-series needs >= 10.8): pip install 'tensorrt>=10.8,<11'"
+        )
 
     h, w = input_size
     params = sum(p.numel() for p in model.parameters())
@@ -248,7 +253,9 @@ def benchmark_trt(
 
         logger = trt.Logger(trt.Logger.WARNING)
         builder = trt.Builder(logger)
-        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+        # EXPLICIT_BATCH is the only mode (and the flag may be absent) from TensorRT 10 on.
+        explicit_batch = getattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH", None)
+        network = builder.create_network(0 if explicit_batch is None else 1 << int(explicit_batch))
         parser = trt.OnnxParser(network, logger)
         if not parser.parse_from_file(str(onnx_path)):
             errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
@@ -587,8 +594,9 @@ def run_comparison_benchmark(
         )
         prec_label = "fp32"
     elif backend == "torch":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         fn = lambda m, lbl: benchmark_torch(
-            m, input_size, label=lbl, batch_size=batch_size, warmup=warmup, iters=iters
+            m.to(device), input_size, label=lbl, batch_size=batch_size, warmup=warmup, iters=iters
         )
         prec_label = "fp32"
     else:

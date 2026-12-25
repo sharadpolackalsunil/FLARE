@@ -97,10 +97,10 @@ def image_fake_scores(det: FLAREDet, x: Tensor) -> Tensor:
     """Highest fake confidence over all anchors, per image: shape (B,)."""
     out = det(x)
     _, obj, cls, _ = flatten_levels(out["levels"], det.config.reg_max)
-    score = obj.sigmoid().squeeze(-1)
+    score = obj.float().sigmoid().squeeze(-1)  # fp32: half-precision sigmoids tie near 0 and 1
     if cls is not None:
         # real_fake class set ("real", "fake"): fake is the last class.
-        score = score * cls[..., -1].sigmoid()
+        score = score * cls[..., -1].float().sigmoid()
     return score.amax(dim=1)
 
 

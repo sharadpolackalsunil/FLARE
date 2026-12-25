@@ -116,9 +116,29 @@ def boundary_f1(pred_mask: np.ndarray, gt_mask: np.ndarray, tolerance: int = 2, 
     return float(0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall))
 
 
+class SegmentationMeter:
+    """Running mask IoU / boundary F1, so a full validation set never has to sit in RAM."""
+
+    def __init__(self, tolerance: int = 2) -> None:
+        self.tolerance = tolerance
+        self.ious: list[float] = []
+        self.f1s: list[float] = []
+
+    def update(self, pred: np.ndarray, gt: np.ndarray) -> None:
+        iou, f1 = mask_iou(pred, gt), boundary_f1(pred, gt, self.tolerance)
+        if iou is not None:
+            self.ious.append(iou)
+        if f1 is not None:
+            self.f1s.append(f1)
+
+    def compute(self) -> dict[str, float]:
+        return {"mask_iou": float(np.mean(self.ious)) if self.ious else float("nan"),
+                "boundary_f1": float(np.mean(self.f1s)) if self.f1s else float("nan"),
+                "n_mask_images": len(self.ious)}
+
+
 def segmentation_scores(pred_masks: Sequence[np.ndarray], gt_masks: Sequence[np.ndarray], tolerance: int = 2) -> dict[str, float]:
-    ious = [v for v in (mask_iou(p, g) for p, g in zip(pred_masks, gt_masks)) if v is not None]
-    f1s = [v for v in (boundary_f1(p, g, tolerance) for p, g in zip(pred_masks, gt_masks)) if v is not None]
-    return {"mask_iou": float(np.mean(ious)) if ious else float("nan"),
-            "boundary_f1": float(np.mean(f1s)) if f1s else float("nan"),
-            "n_mask_images": len(ious)}
+    meter = SegmentationMeter(tolerance)
+    for p, g in zip(pred_masks, gt_masks):
+        meter.update(p, g)
+    return meter.compute()

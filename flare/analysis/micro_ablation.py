@@ -499,11 +499,11 @@ def run_phase0(
             int8_nf_auc: float | None = None
             int8_zs_auc: float | None = None
             if eval_ptq:
-                calib_batch = next(iter(train_loader))[0]
-                ptq_nf = build_ptq_model(clf.cpu(), calib_batch.cpu(), zero_sum_fix=False)
-                ptq_zs = build_ptq_model(clf.cpu(), calib_batch.cpu(), zero_sum_fix=True)
-                s_nf, l_nf = _predict(ptq_nf, eval_loader, torch.device("cpu"))
-                s_zs, l_zs = _predict(ptq_zs, eval_loader, torch.device("cpu"))
+                calib_batch = next(iter(train_loader))[0].to(device)
+                ptq_nf = build_ptq_model(clf, calib_batch, zero_sum_fix=False)
+                ptq_zs = build_ptq_model(clf, calib_batch, zero_sum_fix=True)
+                s_nf, l_nf = _predict(ptq_nf, eval_loader, device)
+                s_zs, l_zs = _predict(ptq_zs, eval_loader, device)
                 int8_nf_auc = _score(s_nf, l_nf, eval_vids)[0]
                 int8_zs_auc = _score(s_zs, l_zs, eval_vids)[0]
 
