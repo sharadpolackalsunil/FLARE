@@ -21,6 +21,7 @@ venv/
 *.pth
 *.ckpt
 *.safetensors
+weights/
 
 # Exported graphs & engines
 *.onnx

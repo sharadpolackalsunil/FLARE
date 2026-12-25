@@ -29,7 +29,7 @@ from torch.utils.data import DataLoader
 
 from flare.det.datasets import CLASS_SETS, OpenForensicsDataset, SBISceneDataset, collate
 from flare.det.losses import DetLoss, LossWeights
-from flare.det.metrics import detection_map, segmentation_scores
+from flare.det.metrics import SegmentationMeter, detection_map
 from flare.det.postprocess import decode, seg_probs
 from flare.models.backbone import FLAREBackboneConfig
 from flare.models.flare_det import FLAREDet, FLAREDetConfig, count_params
@@ -56,21 +56,21 @@ def format_epoch(rec: dict, epochs: int, *, lr: float, is_best: bool) -> str:
 def evaluate(model: FLAREDet, loader: DataLoader, device: torch.device, reg_max: int, image_hw: tuple[int, int],
              conf_thr: float = 0.01) -> dict[str, float]:
     model.eval()
-    preds, gts, pm, gm = [], [], [], []
+    preds, gts, seg = [], [], None
     for x, targets in loader:
-        out = model(x.to(device))
+        out = model(x.to(device, non_blocking=True))
         for d, t in zip(decode(out, reg_max, image_hw, conf_thr=conf_thr), targets):
             preds.append({"boxes": d.boxes.cpu().numpy(), "scores": d.scores.cpu().numpy(),
                           "labels": d.labels.cpu().numpy()})
             gts.append({"boxes": t["boxes"].numpy(), "labels": t["labels"].numpy()})
         probs = seg_probs(out, image_hw)
         if "mask" in probs:
+            seg = seg or SegmentationMeter()
             for p, t in zip(probs["mask"], targets):
-                pm.append(p)
-                gm.append(t["mask"].numpy())
+                seg.update(p, t["mask"].numpy())
     res = detection_map(preds, gts)
-    if pm:
-        res.update(segmentation_scores(pm, gm))
+    if seg is not None:
+        res.update(seg.compute())
     return res
 
 
@@ -131,6 +131,16 @@ def main(argv=None) -> dict:
     p.add_argument("--out", type=Path, default=Path("runs/flare_det"))
     p.add_argument("--max-steps", type=int, default=None, help="debug: stop after this many steps")
     a = p.parse_args(argv)
+    # Fail now rather than after hours of training.
+    need = ("index", "store") if a.data == "sbi_scenes" else ("train_ann", "train_images", "val_ann", "val_images")
+    if bool(a.eval_index) != bool(a.eval_store):
+        p.error("--eval-index and --eval-store must be given together")
+    for name in need + (("eval_index", "eval_store") if a.eval_index else ()):
+        flag, value = "--" + name.replace("_", "-"), getattr(a, name)
+        if not value:
+            p.error(f"--data {a.data} needs {flag}")
+        if not Path(value).exists():
+            p.error(f"{flag}: {value} does not exist")
 
     seed_everything(a.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -146,9 +156,12 @@ def main(argv=None) -> dict:
 
     tr, va = build_data(a, classes)
     gen = torch.Generator().manual_seed(a.seed)
-    tl = DataLoader(tr, batch_size=a.batch_size, shuffle=True, num_workers=a.num_workers, collate_fn=collate,
-                    generator=gen, drop_last=True)
-    vl = DataLoader(va, batch_size=a.batch_size, shuffle=False, num_workers=a.num_workers, collate_fn=collate)
+    loader_kw = dict(num_workers=a.num_workers, collate_fn=collate, pin_memory=device.type == "cuda",
+                     persistent_workers=a.num_workers > 0)
+    tl = DataLoader(tr, batch_size=a.batch_size, shuffle=True, generator=gen, drop_last=True, **loader_kw)
+    if len(tl) == 0:
+        raise ValueError(f"{len(tr)} training images do not fill one batch of {a.batch_size}")
+    vl = DataLoader(va, batch_size=a.batch_size, shuffle=False, **loader_kw)
 
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     total = max(1, a.epochs * len(tl))
@@ -165,7 +178,7 @@ def main(argv=None) -> dict:
         model.train()
         t0, running, n_steps = time.time(), {}, 0
         for x, targets in tl:
-            x = x.to(device)
+            x = x.to(device, non_blocking=True)
             with torch.autocast(device.type, enabled=a.amp and device.type == "cuda"):
                 out = model(x)
             loss, parts = crit(out, targets, (a.size, a.size))
